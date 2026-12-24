@@ -1,0 +1,13 @@
+homeassistant:
+  name: Tesla dev
+http:
+  server_host: 127.0.0.1
+config:
+frontend:
+history:
+logbook:
+zeroconf:
+logger:
+  default: warning
+  logs:
+    homeassistant.components.esphome: info

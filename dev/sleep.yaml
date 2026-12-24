@@ -1,0 +1,9 @@
+# For the sleep tests on a real car: what a new user gets, with logs that show every new value
+packages:
+  board: !include tesla.yaml
+logger:
+  level: VERBOSE
+  logs:
+    esp32_ble: DEBUG
+tesla_ble:
+  vin: !secret real_vin

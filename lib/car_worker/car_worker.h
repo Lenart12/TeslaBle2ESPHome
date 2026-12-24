@@ -1,0 +1,142 @@
+#pragma once
+// Everything that talks to the car: sessions, polling, commands and errors. It runs on its own thread, because the
+// library blocks while it waits. It doesn't use ESPHome, so lib/vehicle-command/test can run it on a PC.
+
+#include <array>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include "pkg/connector/ble/ble.h"
+#include "pkg/vehicle/vehicle.h"
+#include "poll_group.h"
+
+namespace esphome::tesla_ble {
+
+using ::tesla::ByteView;
+using ::tesla::bytes;
+using ::tesla::error;
+using ::tesla::go::Context;
+using ::tesla::vehicle::StateCategory;
+using ::tesla::vehicle::Vehicle;
+using VehicleData = ::tesla::carserver::VehicleData;
+using BodyStatus = VCSEC_VehicleStatus;
+
+/// What has to be ready in the car before a command can run.
+enum class Target : uint8_t {
+  LINK,          // the BLE link, without a session
+  BODY,          // works while the car sleeps
+  INFOTAINMENT,  // wakes the car
+};
+
+/// Something to do with the car. `name` has to be a literal.
+struct Operation {
+  const char *name;
+  Target target;
+  std::function<error(Vehicle &, const Context &)> run;
+  std::optional<StateCategory> group{};  // what it changes, which is read first afterwards
+  ::tesla::go::Time deadline{};  // set by send()
+};
+
+/// Results, called on the worker's thread.
+class CarEvents {
+ public:
+  virtual ~CarEvents() = default;
+  /// The car answered over a secure session, or it was lost.
+  virtual void on_car_connected(bool connected) = 0;
+  /// nullptr means unknown.
+  virtual void on_body_status(const BodyStatus *status) = 0;
+  /// nullptr means unknown.
+  virtual void on_vehicle_data(StateCategory category, std::shared_ptr<const VehicleData> data) = 0;
+  virtual void on_poll_success() = 0;
+  /// Repeats for as long as polling fails.
+  virtual void on_poll_error(const std::string &message) = 0;
+  virtual void on_command_error(const std::string &message) = 0;
+  /// Called once if there was no key yet.
+  virtual void on_new_key(const bytes &key) = 0;
+  /// The first session after pairing: from now on, only this car is trusted.
+  virtual void on_car_key(const bytes &key) = 0;
+};
+
+class CarWorker {
+ public:
+  CarWorker(const std::string &vin, ::tesla::ble::Client *client, CarEvents *events)
+      : client_(client), events_(events), conn_(vin, client) {}
+
+  // Set before run()
+  PollGroup body;  // the only one that is read while the car sleeps, and read along with every other one
+  std::array<PollGroup, size_t(StateCategory::ParentalControls) + 1> groups;  // by StateCategory
+  ::tesla::go::Duration fast_time{std::chrono::seconds(60)};  // after the car arrives, wakes up or gets a command
+  bool unknown_while_asleep{false};  // what isn't read during sleep
+  bytes stored_key;
+  bytes car_key;  // the public key of the car's body controller, or empty to trust the next car
+  Keys_Role role{Keys_Role_ROLE_DRIVER};
+  ::tesla::go::Duration offline_delay{std::chrono::seconds(2)};     // without a beacon, which the car sends all the time
+  ::tesla::go::Duration connect_timeout{std::chrono::seconds(20)};  // once there is a beacon
+  ::tesla::go::Duration retry_delay{std::chrono::seconds(1)};
+  ::tesla::go::Duration answer_timeout{std::chrono::seconds(5)};  // before asking again
+  ::tesla::go::Duration ready_timeout{std::chrono::seconds(1)};   // the same, while infotainment is starting
+  ::tesla::go::Duration unpaired_interval{std::chrono::seconds(10)};
+  ::tesla::go::Duration poll_timeout{std::chrono::seconds(20)};
+  ::tesla::go::Duration command_timeout{std::chrono::seconds(30)};  // until it is sent, with waiting in the queue
+  ::tesla::go::Duration result_timeout{std::chrono::seconds(10)};   // after that. The others in the queue wait for it
+
+  // Called from the main loop
+  void beacon() { this->beacons_.TrySend(true); }  // while there is no link
+  void link_up(int mtu);
+  void link_down();
+  void receive(ByteView data) { this->conn_.rx(data); }
+  /// Queues a command and interrupts polling. Returns false if too many are waiting.
+  bool send(Operation &&operation);
+  bool pair();
+
+  /// The thread's body. Returns only after stop().
+  void run();
+  void stop();
+
+ protected:
+  std::optional<Context> wait_for_link_();
+  void serve_(const Context &link);
+  error prepare_key_();
+  error start_body_session_(const Context &ctx, Vehicle &vehicle);
+  error repeat_(const Context &ctx, ::tesla::go::Duration timeout, ::tesla::go::Duration pause,
+                const std::function<error(const Context &)> &ask);
+  error prepare_(const Context &ctx, Vehicle &vehicle, Target target);
+  error execute_(const Context &link, Vehicle &vehicle, const Operation &operation, bool *sent);
+  error wait_for_infotainment_(const Context &ctx, Vehicle &vehicle);
+  error wake_(const Context &ctx, Vehicle &vehicle);
+  error poll_(const Context &poll, Vehicle &vehicle, bool *reachable);
+  void start_fast_polling_();
+  bool is_fast_polling_() const { return ::tesla::go::Now() < this->fast_until_; }
+  ::tesla::go::Time next_poll_() const;
+  void set_connected_(bool connected);
+  void forget_groups_();
+  void set_poll_context_(const Context &ctx);
+  void cancel_poll_();
+
+  ::tesla::ble::Client *client_;
+  CarEvents *events_;
+  ::tesla::ble::Connection conn_;
+  ::tesla::go::Chan<Context> links_{1};
+  ::tesla::go::Chan<bool> beacons_{1};
+  ::tesla::go::Chan<Operation> operations_{12};
+  Context stop_{Context::WithCancel(Context::Background())};
+  Context link_{Context::Background()};  // main loop only
+  std::mutex poll_mutex_;
+  Context poll_context_{Context::Background()};
+
+  // Worker only
+  std::shared_ptr<::tesla::authentication::NativeECDHKey> key_;
+  std::optional<Operation> pending_;                // runs first on the next link
+  std::optional<StateCategory> changed_;            // by the last command, and not read since
+  std::optional<::tesla::go::Time> lost_at_;        // the first lost link since the car last answered
+  ::tesla::go::Time offline_at_{};
+  bool connected_{false};
+  bool awake_{false};
+  bool infotainment_ready_{false};  // after the car wakes up, it ignores commands for a while
+  bool charging_{false};
+  ::tesla::go::Time fast_until_{};
+};
+
+}  // namespace esphome::tesla_ble

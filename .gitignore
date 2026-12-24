@@ -1,0 +1,5 @@
+.esphome/
+secrets.yaml
+build/
+dev/data/
+.vscode/

@@ -1,0 +1,4 @@
+# Strings, bytes and lists are allocated when used
+* fallback_type:FT_POINTER
+UniversalMessage.Domain enum_to_string:true
+UniversalMessage.MessageFault_E enum_to_string:true

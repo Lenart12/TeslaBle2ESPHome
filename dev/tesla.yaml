@@ -1,0 +1,13 @@
+# The development board, with the entities that a new user gets
+substitutions:
+  name: tesla-dev
+packages:
+  common: !include ../tests/common.yaml
+esp32:
+  variant: esp32c3
+wifi:
+  output_power: 8.5dB
+  power_save_mode: none
+  reboot_timeout: 0s  # so that Bluetooth can be tested without a network
+api:
+  reboot_timeout: 0s

@@ -1,0 +1,5 @@
+teslamotors/vehicle-command c5bdbc35ed54bd62d68b0db997c189b6fdffbf2f (2026-12-10, one commit after v0.4.1)
+nanopb 0.4.9.3 (unchanged)
+
+This is a C++ port of the Go library above, so every file but the .proto ones was rewritten. The headers say what each
+file is a port of, and what was left out or added.

@@ -1,0 +1,159 @@
+# Every entity, by platform. The keys are Tesla's names.
+# name:     shown in Home Assistant, if the key itself doesn't read well
+# state:    body.<field of VCSEC.VehicleStatus>, or <state>.<field of that CarServer state>. A field that ends in .type is a
+#           message that stands for an enum, and gives its tag. The first word is also the group that has to be polled
+# get:      C++ that reads the state s, instead of the path's last part
+# convert:  C++ that converts the value x
+# texts:    a text for each value of the enum, whose C++ names are enum with the value in place of the *
+# keep:     keeps the last value while the car is away
+# commands: methods of the library's Vehicle, or ::functions of our own. With body they don't wake the car. x is the
+#           number, or the option's position
+# options:  a select's options, in the order of the state's values
+# disabled: Home Assistant adds it, but only shows it once the user enables it
+# hub:      handled by TeslaBLE itself, in the method or setter with this name
+# The rest goes to the platform's schema.
+
+sensor:
+  usable_battery_level: {name: Battery level, state: charge_state.usable_battery_level, kind: BATTERY}
+  battery_range: {state: charge_state.battery_range, convert: &km x * 1.609344f, unit_of_measurement: km, device_class: distance, state_class: measurement, accuracy_decimals: 1, icon: "mdi:map-marker-distance"}
+  charge_energy_added: {name: Energy added, state: charge_state.charge_energy_added, unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 1, icon: "mdi:battery-positive"}
+  charger_power: {name: Charging power, state: charge_state.charger_power, kind: POWER_KW, accuracy_decimals: 0, icon: "mdi:ev-station"}
+  charger_actual_current: {name: Charging current, state: charge_state.charger_actual_current, kind: CURRENT, accuracy_decimals: 0, icon: "mdi:current-ac"}
+  charger_voltage: {name: Charging voltage, state: charge_state.charger_voltage, kind: VOLTAGE, accuracy_decimals: 0}
+  minutes_to_charge_limit: {name: Time to charge limit, state: charge_state.minutes_to_charge_limit, kind: DURATION_MIN, icon: "mdi:timer-outline"}
+  charge_rate: {name: Charging speed, state: charge_state.charge_rate_mph, convert: *km, unit_of_measurement: km/h, device_class: speed, state_class: measurement, accuracy_decimals: 0, icon: "mdi:speedometer"}
+  charge_added_rated: {name: Range added, state: charge_state.charge_miles_added_rated, convert: *km, unit_of_measurement: km, device_class: distance, state_class: total_increasing, accuracy_decimals: 1, icon: "mdi:map-marker-plus"}
+  charger_phases: {name: Charging phases, state: charge_state.charger_phases, state_class: measurement, accuracy_decimals: 0, icon: "mdi:sine-wave"}
+  charge_current_request_max: {name: Maximum charging current, state: charge_state.charge_current_request_max, kind: CURRENT, accuracy_decimals: 0, icon: "mdi:current-ac"}
+  charger_pilot_current: {name: Charger current limit, state: charge_state.charger_pilot_current, kind: CURRENT, accuracy_decimals: 0, icon: "mdi:ev-station"}
+  odometer: {state: drive_state.odometer_in_hundredths_of_a_mile, convert: x * 0.01609344f, unit_of_measurement: km, device_class: distance, state_class: total_increasing, accuracy_decimals: 1, icon: "mdi:counter"}
+  active_route_minutes_to_arrival: {name: Time to arrival, state: drive_state.active_route_minutes_to_arrival, kind: DURATION_MIN, icon: "mdi:map-clock"}
+  active_route_miles_to_arrival: {name: Distance to arrival, state: drive_state.active_route_miles_to_arrival, convert: *km, unit_of_measurement: km, device_class: distance, state_class: measurement, accuracy_decimals: 1, icon: "mdi:map-marker-distance"}
+  active_route_traffic_minutes_delay: {name: Traffic delay, state: drive_state.active_route_traffic_minutes_delay, kind: DURATION_MIN, icon: "mdi:traffic-light"}
+  active_route_energy_at_arrival: {name: Battery level on arrival, state: drive_state.active_route_energy_at_arrival, kind: PERCENT, icon: "mdi:battery-clock"}
+  software_update_download_perc: {name: Software update download, state: software_update_state.download_perc, kind: PERCENT, icon: "mdi:progress-download", entity_category: diagnostic}
+  software_update_install_perc: {name: Software update installation, state: software_update_state.install_perc, kind: PERCENT, icon: "mdi:progress-wrench", entity_category: diagnostic}
+  inside_temp_celsius: {name: Inside temperature, state: climate_state.inside_temp_celsius, kind: TEMPERATURE}
+  outside_temp_celsius: {name: Outside temperature, state: climate_state.outside_temp_celsius, kind: TEMPERATURE}
+  tpms_pressure_fl: {name: Front left tire pressure, state: tire_pressure_state.tpms_pressure_fl, <<: &tire {unit_of_measurement: bar, device_class: pressure, state_class: measurement, accuracy_decimals: 2, icon: "mdi:tire"}}
+  tpms_pressure_fr: {name: Front right tire pressure, state: tire_pressure_state.tpms_pressure_fr, <<: *tire}
+  tpms_pressure_rl: {name: Rear left tire pressure, state: tire_pressure_state.tpms_pressure_rl, <<: *tire}
+  tpms_pressure_rr: {name: Rear right tire pressure, state: tire_pressure_state.tpms_pressure_rr, <<: *tire}
+  rssi: {name: Signal strength, hub: set_rssi_sensor, kind: SIGNAL_STRENGTH, icon: "mdi:signal", entity_category: diagnostic}
+  latitude: {state: location_state.latitude, unit_of_measurement: "°", accuracy_decimals: 5, icon: "mdi:latitude"}
+  longitude: {state: location_state.longitude, unit_of_measurement: "°", accuracy_decimals: 5, icon: "mdi:longitude"}
+  heading: {state: location_state.heading, unit_of_measurement: "°", accuracy_decimals: 0, icon: "mdi:compass"}
+  now_playing_duration: {name: Media length, state: media_detail_state.now_playing_duration, convert: x * 0.001f, unit_of_measurement: s, device_class: duration, accuracy_decimals: 0, icon: "mdi:timer-music"}
+  current_limit_mph: {name: Parental speed limit, state: parental_controls_state.parental_controls_settings.current_limit_mph, convert: *km, unit_of_measurement: km/h, device_class: speed, accuracy_decimals: 0, icon: "mdi:car-speed-limiter"}
+
+binary_sensor:
+  front_driver_door: {state: body.closureStatuses.frontDriverDoor, <<: &door {convert: "esphome::tesla_ble::is_open(x)", device_class: door, icon: "mdi:car-door"}}
+  front_passenger_door: {state: body.closureStatuses.frontPassengerDoor, <<: *door}
+  rear_driver_door: {state: body.closureStatuses.rearDriverDoor, <<: *door}
+  rear_passenger_door: {state: body.closureStatuses.rearPassengerDoor, <<: *door}
+  window_open_driver_front: {name: Front driver window, state: closures_state.window_open_driver_front, device_class: window}
+  window_open_passenger_front: {name: Front passenger window, state: closures_state.window_open_passenger_front, device_class: window}
+  window_open_driver_rear: {name: Rear driver window, state: closures_state.window_open_driver_rear, device_class: window}
+  window_open_passenger_rear: {name: Rear passenger window, state: closures_state.window_open_passenger_rear, device_class: window}
+  user_presence: {name: User present, state: body.userPresence, device_class: presence, icon: "mdi:account",
+    convert: "x == VCSEC_UserPresence_E_VEHICLE_USER_PRESENCE_UNKNOWN
+      ? std::nullopt : std::optional(x == VCSEC_UserPresence_E_VEHICLE_USER_PRESENCE_PRESENT)"}
+  conn_charge_cable: {name: Charge cable, state: charge_state.charging_state.type, convert: "x == CarServer_ChargeState_ChargingState_Unknown_tag ? std::nullopt : std::optional(x != CarServer_ChargeState_ChargingState_Disconnected_tag)", device_class: plug}
+  fast_charger_present: {name: Fast charger, state: charge_state.fast_charger_present, device_class: plug, icon: "mdi:ev-plug-tesla"}
+  battery_heater: {state: climate_state.battery_heater, device_class: running}
+  is_preconditioning: {name: Preconditioning, state: climate_state.is_preconditioning, device_class: running, icon: "mdi:air-conditioner"}
+  homelink_nearby: {name: Near Homelink, state: location_state.homelink_nearby, icon: "mdi:garage"}
+  parental_controls_active: {name: Parental controls, state: parental_controls_state.parental_controls_active, icon: "mdi:account-child"}
+  speed_limit_enabled: {name: Parental speed limit, state: parental_controls_state.parental_controls_settings.speed_limit_enabled, icon: "mdi:car-speed-limiter"}
+  curfew_enabled: {name: Parental curfew, state: parental_controls_state.parental_controls_settings.curfew_enabled, icon: "mdi:weather-night"}
+  valet_mode: {state: closures_state.valet_mode, icon: "mdi:account-tie-hat"}
+  connection_status: {hub: set_connection_status_binary_sensor, device_class: connectivity, entity_category: diagnostic}
+
+text_sensor:
+  charging_state: {state: charge_state.charging_state.type, icon: "mdi:lightning-bolt",
+    enum: CarServer_ChargeState_ChargingState_*_tag, texts: [Disconnected, NoPower, Starting, Charging, Complete, Stopped, Calibrating]}
+  charge_port_latch: {state: charge_state.charge_port_latch.type, icon: "mdi:ev-plug-ccs2",
+    enum: CarServer_ChargePortLatchState_*_tag, texts: [SNA, Disengaged, Engaged, Blocking]}
+  charge_limit_reason: {state: charge_state.charge_limit_reason, icon: "mdi:speedometer-slow",
+    enum: CarServer_ChargeState_ChargeLimitReason_ChargeLimitReason*, texts: [None, Evse, BattTempLow, HighSoc, Cabin]}
+  fast_charger_type: {state: charge_state.fast_charger_type.type, icon: "mdi:ev-plug-tesla",
+    enum: CarServer_ChargeState_ChargerType_*_tag, texts: [SNA, Supercharger, Chademo, Gb, ACSingleWireCAN, Combo, MCSingleWireCAN, Other, Tesla]}
+  tire_warning: {state: tire_pressure_state, icon: "mdi:car-tire-alert",
+    get: "esphome::tesla_ble::tire_warning(s.tire_pressure_state)"}
+  shift_state: {name: Gear, state: drive_state.shift_state.type, icon: "mdi:car-shift-pattern",
+    enum: CarServer_ShiftState_*_tag, texts: [Invalid, P, R, "N", D, SNA]}
+  active_route_destination: {name: Destination, state: drive_state.active_route_destination, icon: "mdi:map-marker"}
+  software_update_status: {state: software_update_state.status.type, icon: "mdi:update", entity_category: diagnostic,
+    enum: CarServer_SoftwareUpdateState_SoftwareUpdateStatus_*_tag, texts: [Installing, Scheduled, Available, DownloadingWifiWait, Downloading]}
+  software_update_version: {state: software_update_state.version, convert: "x[0] == ' ' ? std::nullopt : std::optional<std::string>(x)", icon: "mdi:tag-text-outline", entity_category: diagnostic}
+  location_name: {name: Location, state: location_state.location_name, icon: "mdi:map-marker"}
+  now_playing_title: {name: Media title, state: media_state.now_playing_title, icon: "mdi:music"}
+  now_playing_artist: {name: Media artist, state: media_state.now_playing_artist, icon: "mdi:account-music"}
+  now_playing_source: {name: Media source, state: media_state.now_playing_source, icon: "mdi:music-box-multiple",
+    enum: CarServer_MediaSourceType_MediaSourceType_*, texts: [None, AM, FM, XM, Slacker, LocalFiles, iPod, Bluetooth,
+      AuxIn, DAB, Rdio, Spotify, USRadio, EURadio, MediaFile, TuneIn, Stingray, SiriusXM, Tidal, QQMusic, QQMusic2,
+      Ximalaya, OnlineRadio, OnlineRadio2, NetEaseMusic, Browser, Theater, Game, Tutorial, Toybox, RecentsFavorites,
+      HomeApps, Search]}
+  media_playback_status: {state: media_state.media_playback_status, icon: "mdi:play-pause",
+    enum: CarServer_MediaPlaybackStatus_*, texts: [Stopped, Playing, Paused]}
+  now_playing_album: {name: Media album, state: media_detail_state.now_playing_album, icon: "mdi:album"}
+  now_playing_station: {name: Media station, state: media_detail_state.now_playing_station, icon: "mdi:radio"}
+  a2dp_source_name: {name: Media Bluetooth device, state: media_detail_state.a2dp_source_name, icon: "mdi:cellphone-sound"}
+  charge_schedules: {state: charge_schedule_state, icon: "mdi:calendar-clock",
+    get: "std::optional(esphome::tesla_ble::schedules_to_string(s.charge_schedule_state))"}
+  precondition_schedules: {name: Preconditioning schedules, state: preconditioning_schedule_state, icon: "mdi:calendar-clock",
+    get: "std::optional(esphome::tesla_ble::schedules_to_string(s.preconditioning_schedule_state))"}
+  charge_state_timestamp: {name: Charging data updated, state: charge_state, keep: true, device_class: timestamp, entity_category: diagnostic,
+    disabled: true, # because every change is listed in Home Assistant's activity
+    get: "s.charge_state.has_timestamp ? std::optional(s.charge_state.timestamp.seconds) : std::nullopt",
+    convert: "esphome::tesla_ble::timestamp_to_string(x)"}
+  vehicle_sleep_status: {name: Sleep status, state: body.vehicleSleepStatus, icon: "mdi:sleep", entity_category: diagnostic,
+    enum: VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_*, texts: {AWAKE: Awake, ASLEEP: Asleep}}
+  local_name: {name: Bluetooth name, hub: set_local_name_text_sensor, icon: "mdi:information", entity_category: diagnostic}
+  mac_address: {name: Bluetooth address, hub: set_mac_address_text_sensor, icon: "mdi:information", entity_category: diagnostic}
+
+number:  # the command gets the value x. The charging current ends at max_charging_current
+  charge_current_request: {name: Charging current limit, state: charge_state.charge_current_request, commands: [SetChargingAmps(int(x))], min: 1, icon: "mdi:current-ac", device_class: current, unit_of_measurement: A}
+  charge_limit_soc: {name: Charge limit, state: charge_state.charge_limit_soc, commands: [ChangeChargeLimit(int(x))], min: 50, max: 100, icon: "mdi:battery-check", unit_of_measurement: "%"}
+  audio_volume: {name: Media volume, state: media_state.audio_volume, convert: "std::round(x * 10) / 10", commands: [SetVolume(x)], min: 0, max: 10, step: 0.1, icon: "mdi:volume-high"}
+
+select:
+  seat_heater_left: {name: Front left seat heater, state: climate_state, get: "esphome::tesla_ble::seat_heater(TESLA_BLE_FIELD(s.climate_state, auto_seat_climate_left), TESLA_BLE_FIELD(s.climate_state, seat_heater_left))", commands: ["::set_seat_heater<::tesla::vehicle::SeatPosition::FrontLeft>"], options: ["Off", Low, Med, High, Auto], icon: "mdi:car-seat-heater"}
+  seat_heater_right: {name: Front right seat heater, state: climate_state, get: "esphome::tesla_ble::seat_heater(TESLA_BLE_FIELD(s.climate_state, auto_seat_climate_right), TESLA_BLE_FIELD(s.climate_state, seat_heater_right))", commands: ["::set_seat_heater<::tesla::vehicle::SeatPosition::FrontRight>"], options: ["Off", Low, Med, High, Auto], icon: "mdi:car-seat-heater"}
+  seat_heater_rear_left: {name: Rear left seat heater, state: climate_state.seat_heater_rear_left, commands: ["SetSeatHeater({{::tesla::vehicle::SeatPosition::SecondRowLeft, ::tesla::vehicle::Level(x)}})"], <<: &seat {options: ["Off", Low, Med, High], icon: "mdi:car-seat-heater"}}
+  seat_heater_rear_center: {name: Rear center seat heater, state: climate_state.seat_heater_rear_center, commands: ["SetSeatHeater({{::tesla::vehicle::SeatPosition::SecondRowCenter, ::tesla::vehicle::Level(x)}})"], <<: *seat}
+  seat_heater_rear_right: {name: Rear right seat heater, state: climate_state.seat_heater_rear_right, commands: ["SetSeatHeater({{::tesla::vehicle::SeatPosition::SecondRowRight, ::tesla::vehicle::Level(x)}})"], <<: *seat}
+  cabin_overheat_protection: {state: climate_state.cabin_overheat_protection, commands: ["SetCabinOverheatProtection(x != 0, x == 2)"], options: ["Off", "On", No A/C], icon: "mdi:sun-thermometer"}
+
+button:
+  flash_lights: {commands: [FlashLights], icon: "mdi:car-light-high"}
+  honk_horn: {commands: [HonkHorn], icon: "mdi:bugle"}
+  remote_drive: {commands: [RemoteDrive], body: true, icon: "mdi:car-wireless"}
+  toggle_media_playback: {name: Play or pause media, commands: [ToggleMediaPlayback], icon: "mdi:play-pause"}
+  media_next_track: {name: Next track, commands: [MediaNextTrack], icon: "mdi:skip-next"}
+  media_previous_track: {name: Previous track, commands: [MediaPreviousTrack], icon: "mdi:skip-previous"}
+  charge_port_open: {name: Unlock charge port, commands: [ChargePortOpen], icon: "mdi:ev-plug-ccs2"}
+  schedule_software_update: {name: Install software update, commands: ["ScheduleSoftwareUpdate(::tesla::go::seconds(0))"], icon: "mdi:update", entity_category: diagnostic}
+  cancel_software_update: {commands: [CancelSoftwareUpdate], icon: "mdi:cancel", entity_category: diagnostic}
+  wakeup: {name: Wake up, commands: [Wakeup], body: true, icon: "mdi:whistle", entity_category: diagnostic}
+  pair: {hub: pair, icon: "mdi:key-plus", entity_category: diagnostic}
+
+switch:  # on, off
+  charge_enable_request: {name: Charging, state: charge_state.charge_enable_request, commands: [ChargeStart, ChargeStop], icon: "mdi:ev-station"}
+  defrost_mode: {name: Defrost, state: climate_state.defrost_mode.type, convert: x != CarServer_ClimateState_DefrostMode_Off_tag, commands: ["SetPreconditioningMax(true, false)", "SetPreconditioningMax(false, false)"], icon: "mdi:snowflake-melt"}
+  sentry_mode_state: {name: Sentry mode, state: closures_state.sentry_mode_state.type, convert: x != CarServer_ClosuresState_SentryModeState_Off_tag, commands: [SetSentryMode(true), SetSentryMode(false)], icon: "mdi:shield-car"}
+  steering_wheel_heater: {state: climate_state.steering_wheel_heater, commands: [SetSteeringWheelHeater(true), SetSteeringWheelHeater(false)], icon: "mdi:steering"}
+
+cover:  # open, close
+  charge_port: {state: body.closureStatuses.chargePort, commands: [ChargePortOpen, ChargePortClose], device_class: door, icon: "mdi:ev-plug-ccs2"}
+  front_trunk: {state: body.closureStatuses.frontTrunk, commands: [OpenFrunk, null], body: true, device_class: door, icon: "mdi:car-windshield"}
+  rear_trunk: {state: body.closureStatuses.rearTrunk, commands: ["::open_trunk", CloseTrunk], body: true, device_class: door, icon: "mdi:car-back"}
+  windows: {state: closures_state, get: "esphome::tesla_ble::windows_state(s.closures_state)", commands: [VentWindows, CloseWindows], device_class: window, icon: "mdi:car-door"}
+
+lock:  # lock, unlock
+  vehicle_lock_state: {name: Door lock, state: body.vehicleLockState, commands: [Lock, Unlock], body: true, icon: "mdi:car-door-lock",
+    convert: "x == VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED ||
+      x == VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_INTERNAL_LOCKED"}
+
+climate:
+  climate: {icon: "mdi:air-conditioner"}

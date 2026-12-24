@@ -1,0 +1,23 @@
+# The same board with every polling group, and how much memory is left
+packages:
+  board: !include tesla.yaml
+tesla_ble:
+  polling:
+    location: 1min
+    media:
+    media_detail: 1min
+    charge_schedule:
+    preconditioning_schedule:
+    parental_controls:
+debug:
+  update_interval: 30s
+sensor:
+  - platform: debug
+    free:
+      name: Heap free
+    min_free:
+      name: Heap lowest
+    block:
+      name: Heap largest block
+  - platform: uptime
+    name: Uptime

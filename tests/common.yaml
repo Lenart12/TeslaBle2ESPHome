@@ -1,0 +1,36 @@
+# Like example.yaml with every option, but with the code here instead of the one on GitHub.
+# Choose the chip with, for example: esphome -s variant esp32c6 compile common.yaml
+substitutions:
+  variant: esp32s3
+  name: tesla-test-${variant}
+esphome:
+  name: ${name}
+  friendly_name: Tesla
+external_components:
+  - source: ../components
+esp32:
+  variant: ${variant}
+  framework:
+    type: esp-idf
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+api:
+  encryption:
+    key: !secret api_key
+ota:
+  - platform: esphome
+    password: !secret ota_password
+logger:
+tesla_ble:
+  vin: !secret tesla_vin
+  role: driver
+  unknown_while_asleep: true
+  on_connect:
+    - logger.log: The car is here
+  on_disconnect:
+    - logger.log: The car left
+  on_error:
+    - logger.log:
+        format: "Tesla error: %s"
+        args: [x.c_str()]

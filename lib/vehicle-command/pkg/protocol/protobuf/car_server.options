@@ -1,0 +1,4 @@
+# Strings, bytes and lists are allocated when used
+* fallback_type:FT_POINTER
+# Nothing reads this list, and a forged one could take up all memory
+CarServer.NearbyChargingSites.superchargers type:FT_IGNORE

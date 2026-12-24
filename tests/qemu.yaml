@@ -1,0 +1,16 @@
+# common.yaml plus the self-test, with the radios off because QEMU has none. For the ESP32 and the C3:
+#   esphome -s variant esp32c3 compile qemu.yaml && ./qemu.sh esp32c3
+packages:
+  common: !include common.yaml
+external_components:
+  - source: components
+wifi:
+  enable_on_boot: false
+  reboot_timeout: 0s
+api:
+  reboot_timeout: 0s
+esp32_ble:
+  enable_on_boot: false
+logger:
+  hardware_uart: UART0
+tesla_ble_selftest:

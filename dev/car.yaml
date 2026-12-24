@@ -1,0 +1,21 @@
+# For testing on a real car: everything.yaml, detailed logs, and the car's replies for capture.py
+packages:
+  board: !include everything.yaml
+external_components:
+  - source: components
+logger:
+  level: VERBOSE
+  logs:
+    esp32_ble: DEBUG  # several lines for every packet
+tesla_ble:
+  vin: !secret real_vin
+  polling:  # often enough to see changes during a test. For the sleep tests, use sleep.yaml
+    software_update: 1min
+    charge_schedule: 1min
+    preconditioning_schedule: 1min
+    parental_controls: 1min
+tesla_ble_capture:
+text_sensor:
+  - platform: debug
+    reset_reason:
+      name: Reset reason

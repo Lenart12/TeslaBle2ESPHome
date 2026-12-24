@@ -1,0 +1,3 @@
+# Strings, bytes and lists are allocated when used
+* fallback_type:FT_POINTER
+VCSEC.WhitelistOperation_information_E enum_to_string:true

@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "0 4 * * *" # ESPHome's internals and Tesla's messages change, so find out before users do
+
+permissions:
+  contents: read
+
+env:
+  ESP_IDF: v6.1.1
+  NANOPB: 0.4.9.3
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          cache: false
+      - name: Get ESP-IDF's crypto source and Tesla's library
+        run: |
+          git clone -q --depth 1 -b "$ESP_IDF" https://github.com/espressif/esp-idf "$RUNNER_TEMP/idf"
+          git -C "$RUNNER_TEMP/idf" submodule update -q --init --recursive --depth 1 components/mbedtls/mbedtls
+          git clone -q https://github.com/teslamotors/vehicle-command "$RUNNER_TEMP/upstream"
+          git -C "$RUNNER_TEMP/upstream" checkout -q "$(grep -oE '[0-9a-f]{40}' lib/vehicle-command/UPSTREAM)"
+      - name: Build the simulated car, and check that the expected commands are Tesla's
+        run: |
+          lib/vehicle-command/test/upstream/generate.sh "$RUNNER_TEMP/upstream" "$RUNNER_TEMP/car"
+          git diff --exit-code
+      - name: Build
+        run: |
+          cmake -B build -S lib/vehicle-command/test -DIDF_PATH="$RUNNER_TEMP/idf"
+          cmake --build build -j "$(nproc)"
+      - name: Test
+        run: CAR="$RUNNER_TEMP/car" SLOW=1 build/vehicle_command_test
+
+  protobuf:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - run: pip install protobuf grpcio-tools
+      - name: Generate the code from Tesla's latest .proto files, and check that only comments and spacing differ
+        run: |
+          git clone -q --depth 1 https://github.com/teslamotors/vehicle-command "$RUNNER_TEMP/upstream"
+          git clone -q --depth 1 -b "$NANOPB" https://github.com/nanopb/nanopb "$RUNNER_TEMP/nanopb"
+          code() { for file in *.pb.[ch]; do echo "// $file"; gcc -fpreprocessed -dD -E -P "$file"; done; }
+          cd lib/vehicle-command/pkg/protocol/protobuf
+          code > "$RUNNER_TEMP/ours"
+          rm ./*.proto ./*.pb.[ch]
+          cp "$RUNNER_TEMP"/upstream/pkg/protocol/protobuf/*.proto .
+          ./generate.sh "$RUNNER_TEMP/nanopb"
+          code | diff -u "$RUNNER_TEMP/ours" -
+
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        config:
+          - -s variant esp32 compile tests/qemu.yaml
+          - -s variant esp32c3 compile tests/qemu.yaml
+          - -s variant esp32s3 compile tests/common.yaml
+          - -s variant esp32c6 compile tests/common.yaml
+          - compile tests/two-cars.yaml
+          - compile tests/chosen.yaml
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+      - run: pip install esphome
+      - run: cp secrets.example.yaml tests/secrets.yaml
+      - run: esphome ${{ matrix.config }}

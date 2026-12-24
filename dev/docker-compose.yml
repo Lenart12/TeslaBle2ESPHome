@@ -1,0 +1,11 @@
+# Home Assistant on http://localhost:8123, only reachable from this PC
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    container_name: tesla-dev-homeassistant
+    network_mode: host  # to discover the board
+    volumes:
+      - config:/config
+      - ./homeassistant/configuration.yaml:/config/configuration.yaml:ro,z
+volumes:
+  config:
