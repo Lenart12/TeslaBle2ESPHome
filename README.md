@@ -1,4 +1,4 @@
-# Tesla BLE
+# Tesla BLE to ESPHome
 
 [![CI](https://github.com/Lenart12/TeslaBle2ESPHome/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Lenart12/TeslaBle2ESPHome/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/github/v/release/Lenart12/TeslaBle2ESPHome?label=version)](https://github.com/Lenart12/TeslaBle2ESPHome/releases/latest)
