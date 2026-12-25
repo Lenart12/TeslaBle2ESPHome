@@ -9,8 +9,8 @@ names, such as "Battery level" for `usable_battery_level`.
 The group is the [polling group](README.md#polling) that an entity belongs to. If it is off, which some are by default,
 the entity isn't available. Entities without a group, like the buttons, always are.
 
-Names with a \* never got a value from the car that this was tested with, which only charged with AC and had no software
-update waiting. Other cars may send them.
+Names with a \* never got a value from the car that this was tested with, which only charged with AC. Other cars may
+send them.
 
 ## Sensor
 
@@ -143,7 +143,9 @@ Home Assistant shows these separately, under **Diagnostic**.
 | `pair` | Button | | Add the ESP32 as a key. See [Pairing with your car](README.md#pairing-with-your-car). |
 | `wakeup` | Button | | Wake up the car |
 | `charge_state_timestamp` | Text sensor | `charge` | When the car last sent its charging data. Disabled in Home Assistant until you enable it, because it changes all the time. |
-| `software_update_status`\*, `software_update_version`\* | Text sensor | `software_update` | The state and version of a software update |
-| `software_update_download_perc`\*, `software_update_install_perc` | Sensor | `software_update` | Progress of a software update in % |
-| `schedule_software_update` | Button | | Install a waiting software update right away. You can't drive until it is done. |
-| `cancel_software_update` | Button | | Cancel an installation that hasn't started yet |
+| `software_update_status` | Text sensor | `software_update` | The state of a software update, or `No update` |
+| `software_update_version` | Text sensor | `software_update` | Its version |
+| `software_update_scheduled_time_ms` | Text sensor | `software_update` | When Install was pressed. The installation starts 2 minutes later. |
+| `software_update_download_perc`\*, `software_update_install_perc` | Sensor | `software_update` | Progress in %, the installation only while it runs |
+| `schedule_software_update` | Button | | Install a waiting software update in 2 minutes. You can't drive until it is done. |
+| `cancel_software_update` | Button | | Cancel it within those 2 minutes |

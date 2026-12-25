@@ -33,7 +33,9 @@ sensor:
   active_route_traffic_minutes_delay: {name: Traffic delay, state: drive_state.active_route_traffic_minutes_delay, kind: DURATION_MIN, icon: "mdi:traffic-light"}
   active_route_energy_at_arrival: {name: Battery level on arrival, state: drive_state.active_route_energy_at_arrival, kind: PERCENT, icon: "mdi:battery-clock"}
   software_update_download_perc: {name: Software update download, state: software_update_state.download_perc, kind: PERCENT, icon: "mdi:progress-download", entity_category: diagnostic}
-  software_update_install_perc: {name: Software update installation, state: software_update_state.install_perc, kind: PERCENT, icon: "mdi:progress-wrench", entity_category: diagnostic}
+  software_update_install_perc: {name: Software update installation, state: software_update_state, kind: PERCENT, icon: "mdi:progress-wrench", entity_category: diagnostic,
+    # the car sends 1 or 10 % while nothing is being installed
+    get: "s.software_update_state.status.which_type == CarServer_SoftwareUpdateState_SoftwareUpdateStatus_Installing_tag ? TESLA_BLE_FIELD(s.software_update_state, install_perc) : std::nullopt"}
   inside_temp_celsius: {name: Inside temperature, state: climate_state.inside_temp_celsius, kind: TEMPERATURE}
   outside_temp_celsius: {name: Outside temperature, state: climate_state.outside_temp_celsius, kind: TEMPERATURE}
   tpms_pressure_fl: {name: Front left tire pressure, state: tire_pressure_state.tpms_pressure_fl, <<: &tire {unit_of_measurement: bar, device_class: pressure, state_class: measurement, accuracy_decimals: 2, icon: "mdi:tire"}}
@@ -85,8 +87,10 @@ text_sensor:
     enum: CarServer_ShiftState_*_tag, texts: [Invalid, P, R, "N", D, SNA]}
   active_route_destination: {name: Destination, state: drive_state.active_route_destination, icon: "mdi:map-marker"}
   software_update_status: {state: software_update_state.status.type, icon: "mdi:update", entity_category: diagnostic,
-    enum: CarServer_SoftwareUpdateState_SoftwareUpdateStatus_*_tag, texts: [Installing, Scheduled, Available, DownloadingWifiWait, Downloading]}
+    enum: CarServer_SoftwareUpdateState_SoftwareUpdateStatus_*_tag, texts: {Unknown: No update, Installing: Installing, Scheduled: Scheduled,
+      Available: Available, DownloadingWifiWait: DownloadingWifiWait, Downloading: Downloading}}
   software_update_version: {state: software_update_state.version, convert: "x[0] == ' ' ? std::nullopt : std::optional<std::string>(x)", icon: "mdi:tag-text-outline", entity_category: diagnostic}
+  software_update_scheduled_time_ms: {name: Software update scheduled time, state: software_update_state.scheduled_time_ms, convert: "esphome::tesla_ble::timestamp_to_string(x / 1000)", device_class: timestamp, icon: "mdi:calendar-clock", entity_category: diagnostic}
   location_name: {name: Location, state: location_state.location_name, icon: "mdi:map-marker"}
   now_playing_title: {name: Media title, state: media_state.now_playing_title, icon: "mdi:music"}
   now_playing_artist: {name: Media artist, state: media_state.now_playing_artist, icon: "mdi:account-music"}
