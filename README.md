@@ -29,6 +29,14 @@ tesla_ble:
 That's all you need. The car's sensors and controls show up in Home Assistant by themselves. See
 [`example.yaml`](example.yaml) for a complete configuration.
 
+<p>
+  <img src="docs/sensors-1.png" alt="Sensors in Home Assistant, from battery heater to front driver door" align="top" width="32%">
+  <img src="docs/sensors-2.png" alt="Sensors in Home Assistant, from front left tire pressure to user present" align="top" width="32%">
+  <img src="docs/controls.png" alt="Controls in Home Assistant" align="top" width="32%">
+</p>
+
+[`ENTITIES.md`](ENTITIES.md) lists all of them.
+
 ## Pairing with your car
 
 The car has to accept the ESP32 as a key once:
