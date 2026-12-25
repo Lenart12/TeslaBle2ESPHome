@@ -3,6 +3,8 @@ packages:
   board: !include tesla.yaml
 tesla_ble:
   polling:
+    closures:
+    software_update: 10min
     location: 1min
     media:
     media_detail: 1min

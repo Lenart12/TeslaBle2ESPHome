@@ -15,6 +15,7 @@
 
 sensor:
   usable_battery_level: {name: Battery level, state: charge_state.usable_battery_level, kind: BATTERY}
+  battery_level: {name: Total battery level, state: charge_state.battery_level, kind: BATTERY}
   battery_range: {state: charge_state.battery_range, convert: &km x * 1.609344f, unit_of_measurement: km, device_class: distance, state_class: measurement, accuracy_decimals: 1, icon: "mdi:map-marker-distance"}
   charge_energy_added: {name: Energy added, state: charge_state.charge_energy_added, unit_of_measurement: kWh, device_class: energy, state_class: total_increasing, accuracy_decimals: 1, icon: "mdi:battery-positive"}
   charger_power: {name: Charging power, state: charge_state.charger_power, kind: POWER_KW, accuracy_decimals: 0, icon: "mdi:ev-station"}

@@ -115,10 +115,10 @@ These are the groups and their defaults. [ENTITIES.md](ENTITIES.md) lists the en
 | `body` | Doors, trunks, charge port, locks, sleep, user present | The car's | Yes |
 | `charge` | Battery, range, charging | The car's | Yes |
 | `climate` | Temperatures, heaters, defrost, Cabin Overheat Protection | The car's | Yes |
-| `closures` | Windows, Sentry Mode, Valet Mode | The car's | Yes |
 | `drive` | Gear, odometer, navigation | The car's | Yes |
-| `tire_pressure` | Tire pressures and warnings | The car's | Yes |
-| `software_update` | Version, status and progress | 10 min | No |
+| `tire_pressure` | Tire pressures and warnings | 30 min | No |
+| `closures` | Windows, Sentry Mode, Valet Mode | `never` | Yes |
+| `software_update` | Version, status and progress | `never` | No |
 | `location` | Position, place name, Homelink | `never` | No |
 | `media` | Title, artist, source, volume | `never` | Yes |
 | `media_detail` | Album, station, length, Bluetooth device | `never` | Yes |
@@ -126,8 +126,8 @@ These are the groups and their defaults. [ENTITIES.md](ENTITIES.md) lists the en
 | `preconditioning_schedule` | Preconditioning schedules | `never` | No |
 | `parental_controls` | Parental controls | `never` | No |
 
-- The last six are off by default. Give them an interval to turn them on. `5min` is enough for most of them. With nothing
-  after the name, like `media:`, they use the car's intervals.
+- The last eight are off by default. Give them an interval to turn them on. `5min` is enough for most of them. With
+  nothing after the name, like `media:`, they use the car's intervals.
 - Groups without any entities are never read.
 - `body` can't be `never`, because it tells whether the car is awake. It is also read along with every other group.
 - Without `charge`, nothing tells whether the car is charging, so `charging_update_interval` can't be used.

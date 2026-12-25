@@ -27,6 +27,8 @@ tesla_ble:
   - id: model_3
     vin: 5YJ30123456789ABC
     polling:  # those that are off by default
+      closures: 90s
+      software_update: 10min
       location: 90s
       media: 5min
       media_detail: 5min

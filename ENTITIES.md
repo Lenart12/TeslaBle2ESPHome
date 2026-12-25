@@ -9,13 +9,17 @@ names, such as "Battery level" for `usable_battery_level`.
 The group is the [polling group](README.md#polling) that an entity belongs to. If it is off, which some are by default,
 the entity isn't available. Entities without a group, like the buttons, always are.
 
+Names with a \* never got a value from the car that this was tested with, which only charged with AC and had no software
+update waiting. Other cars may send them.
+
 ## Sensor
 
 All values are metric. Home Assistant converts distances, speeds and temperatures if it is set to US units.
 
 | Name | Group | Description |
 |---|---|---|
-| `usable_battery_level` | `charge` | Battery level in % |
+| `usable_battery_level` | `charge` | Battery level in %, without the part that a cold battery can't use right now |
+| `battery_level` | `charge` | Total battery level in %, with that part |
 | `battery_range` | `charge` | Remaining range in km |
 | `charge_energy_added` | `charge` | Energy added in this charging session, in kWh |
 | `charge_added_rated` | `charge` | Range added in this charging session, in km |
@@ -30,16 +34,16 @@ All values are metric. Home Assistant converts distances, speeds and temperature
 | `inside_temp_celsius`, `outside_temp_celsius` | `climate` | Temperatures in °C |
 | `tpms_pressure_fl`, `tpms_pressure_fr`, `tpms_pressure_rl`, `tpms_pressure_rr` | `tire_pressure` | Tire pressures in bar, for the front left, front right, rear left and rear right tire |
 | `odometer` | `drive` | Distance driven in km |
-| `active_route_minutes_to_arrival`, `active_route_miles_to_arrival` | `drive` | Minutes and km left on the current route |
+| `active_route_minutes_to_arrival`\*, `active_route_miles_to_arrival`\* | `drive` | Minutes and km left on the current route |
 | `active_route_traffic_minutes_delay` | `drive` | Delay because of traffic, in minutes |
 | `active_route_energy_at_arrival` | `drive` | Expected battery level on arrival, in % |
 | `latitude`, `longitude`, `heading` | `location` | Where the car is, and its direction in degrees |
-| `now_playing_duration` | `media_detail` | The length of what is playing, in seconds. The car that this was tested with never sent it. |
+| `now_playing_duration`\* | `media_detail` | The length of what is playing, in seconds |
 | `current_limit_mph` | `parental_controls` | The speed limit of the parental controls, in km/h |
 
-The navigation sensors (`active_route_...`, also under [Text sensor](#text-sensor)) depend on what the car sends. The car
-that this was tested with never sent the destination, time or distance. Traffic delay and battery level were for the next
-stop, and a new route took a few minutes to appear. Until then, they showed the previous one.
+The navigation sensors (`active_route_...`, also under [Text sensor](#text-sensor)) depend on what the car sends. On
+the car that this was tested with, traffic delay and battery level were for the next stop, and a new route took a few
+minutes to appear. Until then, they showed the previous one.
 
 ## Binary sensor
 
@@ -53,7 +57,7 @@ stop, and a new route took a few minutes to appear. Until then, they showed the 
 | `battery_heater` | `climate` | Whether the battery is being heated |
 | `is_preconditioning` | `climate` | Whether the car is preconditioning |
 | `valet_mode` | `closures` | Whether Valet Mode is on |
-| `homelink_nearby` | `location` | Whether a Homelink device, like a garage door, is near |
+| `homelink_nearby`\* | `location` | Whether a Homelink device, like a garage door, is near |
 | `parental_controls_active` | `parental_controls` | Whether parental controls are on |
 | `speed_limit_enabled`, `curfew_enabled` | `parental_controls` | Whether they limit the speed or have a curfew |
 
@@ -63,11 +67,11 @@ stop, and a new route took a few minutes to appear. Until then, they showed the 
 |---|---|---|
 | `charging_state` | `charge` | For example `Charging`, `Complete` or `Disconnected` |
 | `charge_port_latch` | `charge` | Whether the charging cable is locked in place, for example `Engaged` |
-| `charge_limit_reason` | `charge` | What limits the charging speed: `None`, `Evse` (the charger), `BattTempLow`, `HighSoc` (a nearly full battery) or `Cabin` |
-| `fast_charger_type` | `charge` | For example `Supercharger` or `Combo` (CCS) |
+| `charge_limit_reason`\* | `charge` | What limits the charging speed: `None`, `Evse` (the charger), `BattTempLow`, `HighSoc` (a nearly full battery) or `Cabin` |
+| `fast_charger_type`\* | `charge` | For example `Supercharger` or `Combo` (CCS) |
 | `tire_warning` | `tire_pressure` | The tires with a pressure warning, for example `Front left, Rear right (serious)`, or `None` |
 | `shift_state` | `drive` | The selected gear, or `Invalid` while the car is off |
-| `active_route_destination` | `drive` | Where the navigation is going |
+| `active_route_destination`\* | `drive` | Where the navigation is going |
 | `location_name` | `location` | Roughly where the car is |
 | `now_playing_title`, `now_playing_artist` | `media` | What is playing |
 | `now_playing_album`, `now_playing_station` | `media_detail` | Its album or radio station |
@@ -139,7 +143,7 @@ Home Assistant shows these separately, under **Diagnostic**.
 | `pair` | Button | | Add the ESP32 as a key. See [Pairing with your car](README.md#pairing-with-your-car). |
 | `wakeup` | Button | | Wake up the car |
 | `charge_state_timestamp` | Text sensor | `charge` | When the car last sent its charging data. Disabled in Home Assistant until you enable it, because it changes all the time. |
-| `software_update_status`, `software_update_version` | Text sensor | `software_update` | The state and version of a software update |
-| `software_update_download_perc`, `software_update_install_perc` | Sensor | `software_update` | Progress of a software update in % |
+| `software_update_status`\*, `software_update_version`\* | Text sensor | `software_update` | The state and version of a software update |
+| `software_update_download_perc`\*, `software_update_install_perc` | Sensor | `software_update` | Progress of a software update in % |
 | `schedule_software_update` | Button | | Install a waiting software update right away. You can't drive until it is done. |
 | `cancel_software_update` | Button | | Cancel an installation that hasn't started yet |
