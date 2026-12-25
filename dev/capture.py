@@ -1,7 +1,7 @@
 """Records a test session: the log, the entities' values, and everything that the car reports, as JSON.
 
 Run it with ESPHome's Python while the board runs car.yaml:
-  ~/.local/share/uv/tools/esphome/bin/python capture.py [address or /dev/ttyACM0]
+  ~/.local/share/uv/tools/esphome/bin/python capture.py [address or /dev/ttyACM0] [name of the key in secrets.yaml]
 
 Over USB it needs no Wi-Fi, but states.jsonl then only has what the log shows: no covers, climate or lock.
 
@@ -82,7 +82,8 @@ def groups(kind, reply):
 async def main():
     messages = load_messages()
     address = sys.argv[1] if len(sys.argv) > 1 else "tesla-dev.local"
-    key = re.search(r'^api_key: *"?([^"\s]+)', (DEV / "secrets.yaml").read_text(), re.M)[1]
+    key_name = sys.argv[2] if len(sys.argv) > 2 else "api_key"
+    key = re.search(rf'^{key_name}: *"?([^"\s]+)', (DEV / "secrets.yaml").read_text(), re.M)[1]
     folder = DEV / "data/sessions" / datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
     folder.mkdir(parents=True)
     log, replies, states = (open(folder / f, "a", buffering=1) for f in ("log.txt", "replies.jsonl", "states.jsonl"))
