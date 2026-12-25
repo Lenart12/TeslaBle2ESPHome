@@ -1,3 +1,5 @@
+// Port of pkg/vehicle/vehicle.go
+
 #include "pkg/vehicle/vehicle.h"
 
 namespace tesla::vehicle {

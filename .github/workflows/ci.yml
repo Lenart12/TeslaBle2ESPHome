@@ -4,7 +4,7 @@ on:
   push:
   pull_request:
   schedule:
-    - cron: "0 4 * * *" # ESPHome's internals and Tesla's messages change, so find out before users do
+    - cron: "0 4 * * *" # ESPHome's internals and Tesla's library change, so find out before users do
 
 permissions:
   contents: read
@@ -39,7 +39,7 @@ jobs:
       - name: Test
         run: CAR="$RUNNER_TEMP/car" SLOW=1 build/vehicle_command_test
 
-  protobuf:
+  upstream:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     steps:
@@ -48,9 +48,11 @@ jobs:
         with:
           python-version: "3.x"
       - run: pip install protobuf grpcio-tools
+      - id: clone
+        name: Get Tesla's latest library
+        run: git clone -q https://github.com/teslamotors/vehicle-command "$RUNNER_TEMP/upstream"
       - name: Generate the code from Tesla's latest .proto files, and check that only comments and spacing differ
         run: |
-          git clone -q --depth 1 https://github.com/teslamotors/vehicle-command "$RUNNER_TEMP/upstream"
           git clone -q --depth 1 -b "$NANOPB" https://github.com/nanopb/nanopb "$RUNNER_TEMP/nanopb"
           code() { for file in *.pb.[ch]; do echo "// $file"; gcc -fpreprocessed -dD -E -P "$file"; done; }
           cd lib/vehicle-command/pkg/protocol/protobuf
@@ -59,6 +61,15 @@ jobs:
           cp "$RUNNER_TEMP"/upstream/pkg/protocol/protobuf/*.proto .
           ./generate.sh "$RUNNER_TEMP/nanopb"
           code | diff -u "$RUNNER_TEMP/ours" -
+      - name: Check that the Go files followed in the port have not changed
+        if: (success() || failure()) && steps.clone.outcome == 'success'
+        run: |
+          base=$(grep -oE '[0-9a-f]{40}' lib/vehicle-command/UPSTREAM)
+          mapfile -t files < <(grep -rhE '^// Ports? of ' --exclude-dir=protobuf --exclude-dir=nanopb lib/vehicle-command | grep -oE '(internal|pkg)/[A-Za-z0-9_/*-]+(\.go)?' | sort -u)
+          [ "${#files[@]}" -gt 0 ]
+          git -C "$RUNNER_TEMP/upstream" log --oneline "$base"..HEAD -- "${files[@]}"
+          git -C "$RUNNER_TEMP/upstream" diff --exit-code "$base"..HEAD -- "${files[@]}"
+          git -C "$RUNNER_TEMP/upstream" ls-files --error-unmatch -- "${files[@]}" > /dev/null
 
   build:
     runs-on: ubuntu-latest
