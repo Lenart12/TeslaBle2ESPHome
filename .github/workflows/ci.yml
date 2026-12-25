@@ -80,3 +80,15 @@ jobs:
       - run: pip install esphome
       - run: cp secrets.example.yaml tests/secrets.yaml
       - run: esphome ${{ matrix.config }}
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
