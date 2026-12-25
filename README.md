@@ -1,6 +1,7 @@
 # Tesla BLE
 
 [![CI](https://github.com/Lenart12/TeslaBle2ESPHome/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Lenart12/TeslaBle2ESPHome/actions/workflows/ci.yml)
+[![Version](https://img.shields.io/github/v/release/Lenart12/TeslaBle2ESPHome?label=version)](https://github.com/Lenart12/TeslaBle2ESPHome/releases/latest)
 [![ESPHome 2026.12 or newer](https://img.shields.io/badge/ESPHome-2026.12%2B-blue)](https://esphome.io)
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue)](LICENSE)
 
