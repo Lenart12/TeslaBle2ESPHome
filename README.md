@@ -2,6 +2,7 @@
 
 [![CI](https://github.com/Lenart12/TeslaBle2ESPHome/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Lenart12/TeslaBle2ESPHome/actions/workflows/ci.yml)
 [![Version](https://img.shields.io/github/v/release/Lenart12/TeslaBle2ESPHome?label=version)](https://github.com/Lenart12/TeslaBle2ESPHome/releases/latest)
+[![vehicle-command](https://img.shields.io/badge/dynamic/regex?url=https%3A%2F%2Fraw.githubusercontent.com%2FLenart12%2FTeslaBle2ESPHome%2Fmain%2Flib%2Fvehicle-command%2FUPSTREAM&search=vehicle-command%20%28%5B0-9a-f%5D%7B7%7D%29&replace=%241&label=vehicle-command&color=blue)](https://github.com/teslamotors/vehicle-command)
 [![ESPHome 2026.12 or newer](https://img.shields.io/badge/ESPHome-2026.12%2B-blue)](https://esphome.io)
 [![License: GPLv3](https://img.shields.io/badge/license-GPLv3-blue)](LICENSE)
 
