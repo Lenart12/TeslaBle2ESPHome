@@ -88,7 +88,13 @@ jobs:
     permissions:
       contents: write
     steps:
-      - run: gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Release with a list of the commits since the last tag
+        run: |
+          last=$(git describe --tags --abbrev=0 "$GITHUB_REF_NAME^" 2>/dev/null || true)
+          git log --format="- %s (%h)" "${last:+$last..}$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          gh release create "$GITHUB_REF_NAME" --verify-tag --notes-file "$RUNNER_TEMP/notes.md"
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
