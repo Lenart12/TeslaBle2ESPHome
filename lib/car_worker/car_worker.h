@@ -81,6 +81,7 @@ class CarWorker {
   ::tesla::go::Duration poll_timeout{std::chrono::seconds(20)};
   ::tesla::go::Duration command_timeout{std::chrono::seconds(30)};  // until it is sent, with waiting in the queue
   ::tesla::go::Duration result_timeout{std::chrono::seconds(10)};   // after that. The others in the queue wait for it
+  ::tesla::go::Duration broadcast_cooldown{std::chrono::seconds(1)};
 
   // Called from the main loop
   void beacon() { this->beacons_.TrySend(true); }  // while there is no link
@@ -114,6 +115,7 @@ class CarWorker {
   void forget_groups_();
   void set_poll_context_(const Context &ctx);
   void cancel_poll_();
+  void on_broadcast_(const ::tesla::universal::RoutableMessage &message);
 
   ::tesla::ble::Client *client_;
   CarEvents *events_;
@@ -121,6 +123,7 @@ class CarWorker {
   ::tesla::go::Chan<Context> links_{1};
   ::tesla::go::Chan<bool> beacons_{1};
   ::tesla::go::Chan<Operation> operations_{12};
+  ::tesla::go::Chan<::tesla::go::Empty> broadcast_wake_{1};
   Context stop_{Context::WithCancel(Context::Background())};
   Context link_{Context::Background()};  // main loop only
   std::mutex poll_mutex_;
@@ -137,6 +140,9 @@ class CarWorker {
   bool infotainment_ready_{false};  // after the car wakes up, it ignores commands for a while
   bool charging_{false};
   ::tesla::go::Time fast_until_{};
+  std::optional<BodyStatus> last_body_status_;
+  std::optional<::tesla::go::Time> broadcast_poll_at_;  // when to check what a broadcast said
+  std::optional<::tesla::go::Time> last_broadcast_poll_;
 };
 
 }  // namespace esphome::tesla_ble

@@ -227,6 +227,10 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
       status.sub_message.vehicleStatus.vehicleSleepStatus =
           this->asleep ? VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_ASLEEP
                        : VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_AWAKE;
+      status.sub_message.vehicleStatus.vehicleLockState =
+          this->locked ? VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED
+                       : VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_UNLOCKED;
+      this->body_reads++;
       universal::SetProtobufMessageAsBytes(&reply, proto::Marshal(status).first);
     } else if (!this->paired) {
       reply.has_signedMessageStatus = true;
@@ -261,10 +265,26 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
     }
     if (this->tamper)
       this->tamper(request, reply);
-    bytes out = proto::Marshal(reply).first;
+    this->send_frame(reply);
+  }
+
+  void send_frame(const ::tesla::universal::RoutableMessage &message) {
+    bytes out = ::tesla::proto::Marshal(message).first;
     const uint8_t size[] = {uint8_t(out.size() >> 8), uint8_t(out.size())};
     out.insert(out.begin(), size, size + 2);
     this->worker.receive(out);
+  }
+
+  void send_vcsec_broadcast(const BodyStatus &status) {
+    namespace universal = ::tesla::universal;
+    ::tesla::vcsec::FromVCSECMessage from_vcsec;
+    from_vcsec.which_sub_message = VCSEC_FromVCSECMessage_vehicleStatus_tag;
+    from_vcsec.sub_message.vehicleStatus = status;
+    universal::RoutableMessage msg;
+    universal::SetDomain(&msg.has_from_destination, &msg.from_destination, ::tesla::protocol::DomainVCSEC);
+    universal::SetDomain(&msg.has_to_destination, &msg.to_destination, UniversalMessage_Domain_DOMAIN_BROADCAST);
+    universal::SetProtobufMessageAsBytes(&msg, ::tesla::proto::Marshal(from_vcsec).first);
+    this->send_frame(msg);
   }
 
   error WriteCharacteristic(const Context &, ByteView data) override {
@@ -285,7 +305,10 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
     this->connected = value;
     this->connects += value;
   }
-  void on_body_status(const BodyStatus *) override {}
+  void on_body_status(const BodyStatus *status) override {
+    std::lock_guard<std::mutex> lock(this->mutex);
+    this->body = status == nullptr ? std::nullopt : std::optional(*status);
+  }
   void on_vehicle_data(StateCategory category, std::shared_ptr<const VehicleData> value) override {
     std::lock_guard<std::mutex> lock(this->mutex);
     this->reads[category] += value != nullptr;
@@ -318,12 +341,13 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
   std::map<::tesla::universal::Domain, std::unique_ptr<::tesla::authentication::Verifier>> verifiers;
   bytes incoming;
   std::mutex mutex;
-  std::atomic<bool> paired, deaf{false}, asleep{false};
+  std::atomic<bool> paired, deaf{false}, asleep{false}, locked{false};
   std::atomic<bool> mute{false};  // no answer when asked for the tire pressure
   std::atomic<int> ignore{0};  // how many of the next requests to infotainment get no answer
-  std::atomic<int> polls{0}, commands{0};
+  std::atomic<int> polls{0}, commands{0}, body_reads{0};
   bool connected{false};
   int connects{0}, car_keys{0};
+  std::optional<BodyStatus> body;
   std::map<StateCategory, std::shared_ptr<const VehicleData>> data;
   std::map<StateCategory, int> reads;
   std::vector<StateCategory> order;
@@ -866,4 +890,62 @@ TEST(WorkerIgnoresAnUnencryptedReplyToACommand) {
   CHECK(car.worker.send({"Lock", Target::BODY, LOCK}));
   CHECK(car.wait([&] { return car.command_errors.size() == 1; }));
   CHECK(car.commands == 1 && car.command_errors[0] == "Lock: the car did not answer in time");
+}
+
+TEST(WorkerBroadcastTriggersAuthenticatedPoll) {
+  FakeCar car;
+  car.worker.broadcast_cooldown = ms(20);
+  car.worker.fast_time = ms(1);
+  car.worker.body.interval = car.worker.body.charging_interval = go::hours(1);
+  for (auto &group : car.worker.groups)
+    group.enabled = false;
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  std::this_thread::sleep_for(ms(30));
+
+  // Unchanged broadcast is ignored
+  const int before = car.body_reads;
+  BodyStatus same{};
+  same.vehicleSleepStatus = VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_AWAKE;
+  same.vehicleLockState = VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_UNLOCKED;
+  car.send_vcsec_broadcast(same);
+  std::this_thread::sleep_for(ms(40));
+  CHECK(car.body_reads == before);
+
+  // Changed broadcast triggers an authenticated poll without trusting the broadcast payload directly
+  BodyStatus changed = same;
+  changed.vehicleLockState = VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED;
+  car.send_vcsec_broadcast(changed);
+  CHECK(car.wait([&] { return car.body_reads > before; }));
+  {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    CHECK(car.body->vehicleLockState == VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_UNLOCKED);
+  }
+
+  // When the authenticated state also matches the change, the updated state is published
+  std::this_thread::sleep_for(ms(30));
+  car.locked = true;
+  const int before2 = car.body_reads;
+  car.send_vcsec_broadcast(changed);
+  CHECK(car.wait([&] { return car.body_reads > before2 && car.body->vehicleLockState == VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED; }));
+}
+
+TEST(WorkerBroadcastDoesNotWakeSleepingCar) {
+  FakeCar car;
+  car.asleep = true;
+  car.worker.broadcast_cooldown = ms(20);
+  car.worker.fast_time = ms(1);
+  car.worker.body.interval = car.worker.body.charging_interval = go::hours(1);
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  std::this_thread::sleep_for(ms(30));
+
+  const int before = car.body_reads;
+  BodyStatus status{};
+  status.vehicleSleepStatus = VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_ASLEEP;
+  status.vehicleLockState = VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED;
+  car.locked = true;
+  car.send_vcsec_broadcast(status);
+  CHECK(car.wait([&] { return car.body_reads > before && car.body->vehicleLockState == VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED; }));
+  CHECK(car.asleep.load());
+  CHECK(car.commands == 0);
+  CHECK(car.reads.empty());
 }

@@ -27,6 +27,20 @@ static bool is_refusal(const error &err) {
   return errors::As<protocol::NominalError>(err) != nullptr || errors::As<protocol::RoutableMessageError>(err) != nullptr;
 }
 
+static bool body_status_differs(const BodyStatus &a, const BodyStatus &b) {
+  if (a.vehicleLockState != b.vehicleLockState || a.vehicleSleepStatus != b.vehicleSleepStatus ||
+      a.userPresence != b.userPresence || a.has_closureStatuses != b.has_closureStatuses)
+    return true;
+  if (!a.has_closureStatuses)
+    return false;
+  const auto &ca = a.closureStatuses;
+  const auto &cb = b.closureStatuses;
+  return ca.frontDriverDoor != cb.frontDriverDoor || ca.frontPassengerDoor != cb.frontPassengerDoor ||
+         ca.rearDriverDoor != cb.rearDriverDoor || ca.rearPassengerDoor != cb.rearPassengerDoor ||
+         ca.rearTrunk != cb.rearTrunk || ca.frontTrunk != cb.frontTrunk || ca.chargePort != cb.chargePort ||
+         ca.tonneau != cb.tonneau;
+}
+
 void CarWorker::link_up(int mtu) {
   this->conn_.Reset(mtu);
   this->link_ = Context::WithCancel(this->stop_);
@@ -129,8 +143,11 @@ void CarWorker::serve_(const Context &link) {
   error err = this->prepare_key_();
   if (err == nullptr)
     std::tie(vehicle, err) = vehicle::NewVehicle(&this->conn_, this->key_);
-  if (err == nullptr)
+  if (err == nullptr) {
+    vehicle->dispatcher->SetBroadcastHandler(
+        [this](const universal::RoutableMessage &message) { this->on_broadcast_(message); });
     err = vehicle->Connect(link);
+  }
   if (err != nullptr) {
     this->events_->on_poll_error(describe("Connect", err));
     this->client_->CancelConnection();
@@ -141,6 +158,8 @@ void CarWorker::serve_(const Context &link) {
   int failures = 0;
   go::Time retry_at{};
   this->body.last.reset();
+  this->broadcast_poll_at_.reset();
+  this->broadcast_wake_.Clear();
   while (true) {
     // The library keeps a session even if the car doesn't know the key, and the next poll would mistake it for a good one
     if (errors::Is(err, protocol::ErrKeyNotPaired))
@@ -150,8 +169,10 @@ void CarWorker::serve_(const Context &link) {
     this->set_poll_context_(poll);
     const auto next = std::max(retry_at, this->next_poll_());
     if (!this->pending_.has_value()) {
-      if (Select(vehicle->dispatcher.get(), link.Done(), this->operations_, After(next - go::Now())) == 0)
+      if (Select(vehicle->dispatcher.get(), link.Done(), this->operations_, this->broadcast_wake_,
+                 After(next - go::Now())) == 0)
         return;
+      this->broadcast_wake_.Clear();
       this->pending_ = this->operations_.TryRecv();
     }
 
@@ -288,6 +309,8 @@ void CarWorker::start_fast_polling_() { this->fast_until_ = go::Now() + this->fa
 go::Time CarWorker::next_poll_() const {
   const bool fast = this->is_fast_polling_();
   auto next = this->body.due(this->charging_, fast);
+  if (this->broadcast_poll_at_.has_value())
+    next = std::min(next, *this->broadcast_poll_at_);
   if (this->awake_) {
     for (const auto &group : this->groups) {
       if (group.enabled)
@@ -301,6 +324,11 @@ go::Time CarWorker::next_poll_() const {
 error CarWorker::poll_(const Context &poll, Vehicle &vehicle, bool *reachable) {
   const auto start = go::Now();
   const auto ctx = Context::WithTimeout(poll, this->poll_timeout);
+  if (this->broadcast_poll_at_.has_value()) {  // a broadcast during this read asks for another one
+    this->broadcast_poll_at_.reset();
+    this->last_broadcast_poll_ = start;
+    this->body.last.reset();  // until it succeeds
+  }
   if (error err = this->start_body_session_(ctx, vehicle))
     return err;
   std::optional<BodyStatus> status;
@@ -315,6 +343,7 @@ error CarWorker::poll_(const Context &poll, Vehicle &vehicle, bool *reachable) {
   *reachable = true;
   this->lost_at_.reset();
   this->body.last = start;
+  this->last_body_status_ = *status;
   this->events_->on_body_status(&*status);
   this->set_connected_(true);
 
@@ -376,6 +405,7 @@ void CarWorker::set_connected_(bool connected) {
     this->start_fast_polling_();
   } else {
     this->awake_ = this->charging_ = this->infotainment_ready_ = false;
+    this->last_body_status_.reset();
     this->events_->on_body_status(nullptr);
     this->forget_groups_();
   }
@@ -387,6 +417,26 @@ void CarWorker::forget_groups_() {
     if (this->groups[i].enabled)
       this->events_->on_vehicle_data(StateCategory(i), nullptr);
   }
+}
+
+/// Unauthenticated VCSEC status broadcasts only trigger an immediate authenticated BodyControllerState poll.
+void CarWorker::on_broadcast_(const universal::RoutableMessage &message) {
+  auto from_vcsec = std::make_unique<vcsec::FromVCSECMessage>();
+  if (proto::Unmarshal(universal::GetProtobufMessageAsBytes(message), from_vcsec.get()) != nullptr)
+    return;
+  if (from_vcsec->which_sub_message != VCSEC_FromVCSECMessage_vehicleStatus_tag)
+    return;
+  const BodyStatus &status = from_vcsec->sub_message.vehicleStatus;
+  if (this->last_body_status_.has_value() && !body_status_differs(status, *this->last_body_status_))
+    return;
+  if (this->broadcast_poll_at_.has_value())
+    return;
+  // One that comes too soon waits for the cooldown, because it may be the last one for a while
+  this->broadcast_poll_at_ = go::Now();
+  if (this->last_broadcast_poll_.has_value())
+    this->broadcast_poll_at_ =
+        std::max(*this->broadcast_poll_at_, *this->last_broadcast_poll_ + this->broadcast_cooldown);
+  this->broadcast_wake_.TrySend({});
 }
 
 }  // namespace esphome::tesla_ble

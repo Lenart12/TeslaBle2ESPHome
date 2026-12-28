@@ -177,6 +177,16 @@ void Dispatcher::process_(universal::RoutableMessage message) {
   const UniversalMessage_Destination &destination = message.to_destination;
   switch (destination.which_sub_destination) {
     case UniversalMessage_Destination_domain_tag:
+      // Deviation from upstream: forward plaintext VCSEC broadcasts when a handler is registered.
+      if (destination.sub_destination.domain == UniversalMessage_Domain_DOMAIN_BROADCAST &&
+          key.domain == protocol::DomainVCSEC && requestUUID.empty() &&
+          universal::GetSignatureData(message) == nullptr &&
+          universal::GetSessionInfo(message).data() == nullptr &&
+          message.which_payload == UniversalMessage_RoutableMessage_protobuf_message_as_bytes_tag &&
+          this->onBroadcast != nullptr) {
+        this->onBroadcast(message);
+        return;
+      }
       LOG_DEBUG("[%s] Dropping message to %s", requestID(message).c_str(),
                 UniversalMessage_Domain_name(destination.sub_destination.domain));
       return;

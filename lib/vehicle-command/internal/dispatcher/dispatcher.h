@@ -2,7 +2,10 @@
 // Port of internal/dispatcher/dispatcher.go. Cache and LoadCache are not ported, because there is no session cache.
 // Tesla runs a listener goroutine. Here the thread that waits for a response handles incoming messages meanwhile (see
 // go::Pump), which saves a task's stack per car. All methods have to be called from that one thread.
+// Deviation from upstream: SetBroadcastHandler() forwards plaintext VCSEC -> DOMAIN_BROADCAST messages instead of
+// dropping them.
 
+#include <functional>
 #include <map>
 
 #include "internal/dispatcher/session.h"
@@ -11,6 +14,8 @@
 namespace tesla::dispatcher {
 
 using ReceiverResult = std::pair<std::unique_ptr<protocol::Receiver>, error>;
+// Deviation from upstream: callback for plaintext VCSEC broadcasts.
+using BroadcastHandler = std::function<void(const universal::RoutableMessage &)>;
 
 /// Handles the RoutableMessage protocol layer for a Vehicle. (Go declares this interface in pkg/vehicle/vehicle.go.)
 class sender : public go::Pump {
@@ -33,6 +38,8 @@ class sender : public go::Pump {
   virtual go::Duration RetryInterval() const = 0;
   /// Sets the maximum allowed clock error.
   virtual void SetMaxLatency(go::Duration latency) = 0;
+  /// Called for plaintext VCSEC broadcasts addressed to DOMAIN_BROADCAST. (Deviation from upstream.)
+  virtual void SetBroadcastHandler(BroadcastHandler) {}
 };
 
 /// Dispatcher objects send (encrypted) messages to a vehicle and route incoming messages to the appropriate receiver
@@ -57,6 +64,8 @@ class Dispatcher : public sender {
   ReceiverResult RequestSessionInfo(const go::Context &ctx, universal::Domain domain);
   void ClearSessions() override { this->sessions.clear(); }
   ByteView RemotePublicKey(universal::Domain domain) const override;
+  // Deviation from upstream.
+  void SetBroadcastHandler(BroadcastHandler handler) override { this->onBroadcast = std::move(handler); }
 
   // go::Pump
   bool ProcessNext() override;
@@ -71,6 +80,7 @@ class Dispatcher : public sender {
   bool listening{false};
   std::map<universal::Domain, std::unique_ptr<session>> sessions;
   std::map<receiverKey, receiver *> handlers;
+  BroadcastHandler onBroadcast;  // Deviation from upstream.
 
  protected:
   /// Returns true if the caller should retry.
