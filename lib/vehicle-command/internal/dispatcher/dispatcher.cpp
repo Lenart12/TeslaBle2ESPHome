@@ -236,6 +236,8 @@ error Dispatcher::Start(const go::Context &ctx) {
 }
 
 bool Dispatcher::ProcessNext() {
+  if (this->timer != nullptr && go::Now() >= this->timer->WakeAt())
+    this->timer->Fire();  // Deviation from upstream.
   if (!this->listening)
     return false;
   const auto messageBytes = this->conn->Receive().TryRecv();

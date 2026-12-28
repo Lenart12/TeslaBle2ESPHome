@@ -80,8 +80,10 @@ void TeslaBLE::dump_config() {
   ESP_LOGCONFIG(TAG,
                 "Tesla BLE:\n"
                 "  Name: %s\n"
-                "  Key: %s",
-                this->client_->get_local_name(), this->worker_.stored_key.empty() ? "none yet" : "stored");
+                "  Key: %s\n"
+                "  Streaming: %s",
+                this->client_->get_local_name(), this->worker_.stored_key.empty() ? "none yet" : "stored",
+                YESNO(this->worker_.streaming));
 }
 
 void TeslaBLE::send(Operation &&operation) {

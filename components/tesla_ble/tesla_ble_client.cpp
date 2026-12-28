@@ -10,7 +10,7 @@ namespace esphome::tesla_ble {
 ESPHOME_LOG_TAG(TAG, "tesla_ble.client");
 
 static constexpr uint32_t LINK_TIMEOUT_MS = 10000;
-static constexpr auto WRITE_TIMEOUT = std::chrono::seconds(5);
+static constexpr auto WRITE_TIMEOUT = std::chrono::milliseconds(2500);  // the car usually confirms within 0.25 s
 static constexpr uint8_t MAX_FAILED_WRITES = 3;
 // The library tries again after the first one, but not after the second one, because the car may have got the message
 static const ::tesla::error ERR_WRITE_FAILED = ::tesla::protocol::NewError("could not write to the car", false, true);

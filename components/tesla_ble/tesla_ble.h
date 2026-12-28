@@ -27,7 +27,7 @@
 namespace esphome::tesla_ble {
 
 /// The most used was 4060 bytes, on an ESP32.
-constexpr uint32_t WORKER_STACK_SIZE = 6144;
+constexpr uint32_t WORKER_STACK_SIZE = 8192;
 
 /// A command without arguments, as generated from entities.yaml.
 struct Command {
@@ -65,6 +65,7 @@ class TeslaBLE : public Component, public CarEvents {
   void set_role(Keys_Role role) { this->worker_.role = role; }
   void set_fast_poll_time(uint32_t ms) { this->worker_.fast_time = std::chrono::milliseconds(ms); }
   void set_unknown_while_asleep(bool unknown) { this->worker_.unknown_while_asleep = unknown; }
+  void set_streaming(bool enabled) { this->worker_.streaming = enabled; }
   void set_body_polling(uint32_t interval, uint32_t charging_interval, bool fast) {
     this->set_polling_(this->worker_.body, interval, charging_interval, fast);
   }

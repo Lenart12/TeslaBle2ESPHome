@@ -1,0 +1,53 @@
+syntax = "proto3";
+
+package Stream;
+
+import "google/protobuf/timestamp.proto";
+
+// Undocumented CarServer streaming messages, kept outside lib/vehicle-command so upstream .proto files stay untouched.
+// Wire-compatible with CarServer.Action / CarServer.Response; uses package Stream to avoid C symbol collisions.
+// Regenerate with nanopb 0.4.9.3: nanopb_generator.py -q -I . -I /usr/include --cpp-descriptors stream.proto
+
+message Action {
+  VehicleAction vehicleAction = 2;
+}
+
+message VehicleAction {
+  oneof vehicle_action_msg {
+    VehicleDataSubscription vehicleDataSubscription = 37;
+    VehicleDataAck vehicleDataAck = 38;
+    CancelVehicleDataSubscription cancelVehicleDataSubscription = 171;
+  }
+}
+
+message VehicleDataSubscription {
+  int32 subscription_duration_s = 3;
+  int32 charge_state_max_update_rate_ms = 5;
+  int32 climate_state_max_update_rate_ms = 6;
+  int32 drive_state_max_update_rate_ms = 7;
+  int32 location_state_max_update_rate_ms = 10;
+  int32 closures_state_max_update_rate_ms = 11;
+  int32 subscription_ping_s = 12;
+  int32 charge_schedule_state_max_update_rate_ms = 15;
+  int32 preconditioning_schedule_state_max_update_rate_ms = 16;
+}
+
+message VehicleDataAck {
+  google.protobuf.Timestamp charge_state = 2;
+  google.protobuf.Timestamp climate_state = 3;
+  google.protobuf.Timestamp closures_state = 4;
+  google.protobuf.Timestamp drive_state = 5;
+  google.protobuf.Timestamp location_state = 7;
+  google.protobuf.Timestamp charge_schedule_state = 12;
+  google.protobuf.Timestamp preconditioning_schedule_state = 13;
+}
+
+message CancelVehicleDataSubscription {}
+
+message Response {
+  VehicleDataSubscriptionResponse vehicle_data_subscription_response = 6;
+}
+
+message VehicleDataSubscriptionResponse {
+  string error = 3;
+}

@@ -78,6 +78,8 @@ Updates keep the key. A new or erased board creates a new one, so pair it and de
 - **polling** (*Optional*): Other settings for some parts of the car's state. See [Polling](#polling).
 - **unknown_while_asleep** (*Optional*, boolean): Whether values that aren't checked while the car sleeps become unknown,
   like when it is away. See [Good to know](#good-to-know). Defaults to `false`.
+- **streaming** (*Optional*, boolean): Whether the car sends changes right away while it is in use. See
+  [Streaming](#streaming). Defaults to `true`.
 - **max_charging_current** (*Optional*, int): Where the charging current slider ends, from `5` to `80` A. See
   [Charging current](#charging-current). Defaults to `48`.
 
@@ -142,6 +144,32 @@ These are the groups and their defaults. [ENTITIES.md](ENTITIES.md) lists the en
 - `body` can't be `never`, because it tells whether the car is awake. It is also read along with every other group.
 - Without `charge`, nothing tells whether the car is charging, so `charging_update_interval` can't be used.
 - If you turn on `location`, Home Assistant records where your car has been.
+
+## Streaming
+
+While the car is in use, it sends changes by itself, so they show up within a second or two instead of at the next check.
+This is on by default. To turn it off:
+
+```yaml
+tesla_ble:
+  vin: 5YJ30123456789ABC
+  streaming: false
+```
+
+The car streams:
+
+- while it charges or drives, while the climate control is on, and while someone is inside
+- while a door or trunk is open
+- for 5 minutes after it wakes up, is locked or unlocked, someone gets in or out, or a door, a trunk or the charge port
+  opens or closes
+- during `fast_poll_time`
+
+After that it stops, so that the car can fall asleep. A door or trunk that stays open keeps the car awake.
+
+- These [groups](#polling) can be streamed, if they are on: `charge`, `climate`, `drive`, `closures`, `location`,
+  `charge_schedule` and `preconditioning_schedule`. The others are checked at their intervals.
+- Streaming adds more history to Home Assistant, above all while the car charges, or if `location` is on. Turn it off if
+  that is too much.
 
 ## Choosing your own entities
 
@@ -234,8 +262,10 @@ ESP32 can connect to three Bluetooth devices by default, and each car is one of 
 - While the car sleeps, only its locks, doors and whether someone is inside are checked, which doesn't wake it. The
   other values stay as they were, unless you set `unknown_while_asleep`. If the ESP32 restarts or loses the connection,
   they are unknown until the car wakes up.
-- While the car is awake, every [group](#polling) that is on is checked. With the default settings, the car that this was
-  tested with still fell asleep 12 to 14 minutes after it was locked.
+- Doors, trunks, the charge port and locks show changes right away, even without streaming. Falling asleep and waking up
+  can take until the next check to show.
+- While the car is awake, every [group](#polling) that is on is checked. This doesn't stop it from falling asleep: without
+  [streaming](#streaming), the car that this was tested with fell asleep 12 to 14 minutes after it was locked.
 - Sending a command wakes the car up if needed, which takes about 5 seconds. The door lock works without waking it. A
   command that can't be delivered within 30 seconds is dropped.
 - When the car is away, values become unknown. Switches, covers and the climate's mode keep their last state, because
@@ -247,6 +277,8 @@ ESP32 can connect to three Bluetooth devices by default, and each car is one of 
   [Pairing with your car](#pairing-with-your-car). If it says nothing, move the ESP32 closer to the car and check the VIN.
 - **A command doesn't work:** look at the log, or at your own [error sensor](#errors). The message starts with the name of
   the command.
+- **The car keeps disconnecting:** don't set `power_save_mode: none` under `wifi`. Wi-Fi and Bluetooth share one radio, and
+  that leaves less time for Bluetooth, above all while the car streams.
 
 ## See also
 

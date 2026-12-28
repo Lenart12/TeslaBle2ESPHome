@@ -177,6 +177,17 @@ class Pump {
   virtual bool ProcessNext() = 0;
   /// True if a message is waiting. The caller holds Mutex().
   virtual bool Pending() const = 0;
+  /// When ProcessNext() has something to do even without a message.
+  virtual Time WakeAt() const { return Time::max(); }
+};
+
+/// Work that has to be done on time, also while select() waits for something else.
+class Timer {
+ public:
+  virtual ~Timer() = default;
+  virtual Time WakeAt() const = 0;
+  /// Called once WakeAt() has passed. It has to move WakeAt() before it waits for anything itself.
+  virtual void Fire() = 0;
 };
 
 /// Waits until one case is ready and returns its index. If several are ready, the first one wins.
@@ -194,6 +205,8 @@ template<typename... Cases> int Select(Pump *pump, const Cases &...cases) {
     if (pump != nullptr && pump->Pending())
       continue;  // arrived after ProcessNext() looked
     Time wake = Now() + MAX_SLICE;
+    if (pump != nullptr)
+      wake = std::min(wake, pump->WakeAt());
     ((wake = std::min(wake, cases.WakeAt())), ...);
     Wake().wait_until(lock, wake);
   }

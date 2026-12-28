@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "car_worker.h"
+#include "stream_proto.h"
 #include "testing.h"
 #include "verifier.h"
 
@@ -212,6 +213,11 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
       const auto esp_key = proto::GetBytes(request.payload.session_info_request.public_key);
       verifier = ::tesla::authentication::NewVerifier(*this->keys[domain], ::tesla::AsBytes(VIN), domain,
                                                       esp_key).first;
+      if (domain == ::tesla::protocol::DomainInfotainment) {
+        std::lock_guard<std::mutex> lock(this->stream_mutex);
+        this->stream_uuid.clear();
+        this->stream_acked_mask = 0;
+      }
       auto info = verifier->SessionInfo();
       if (!this->paired)  // authentic, but useless
         info.status = Signatures_Session_Info_Status_SESSION_INFO_STATUS_KEY_NOT_ON_WHITELIST;
@@ -230,6 +236,10 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
       status.sub_message.vehicleStatus.vehicleLockState =
           this->locked ? VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED
                        : VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_UNLOCKED;
+      if (this->port_open) {
+        status.sub_message.vehicleStatus.has_closureStatuses = true;
+        status.sub_message.vehicleStatus.closureStatuses.chargePort = VCSEC_ClosureState_E_CLOSURESTATE_OPEN;
+      }
       this->body_reads++;
       universal::SetProtobufMessageAsBytes(&reply, proto::Marshal(status).first);
     } else if (!this->paired) {
@@ -240,18 +250,37 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
       auto [plaintext, err] = verifier->Verify(request);
       CHECK_OK(err);
       if (domain == ::tesla::protocol::DomainInfotainment) {
-        ::tesla::carserver::Action action;
-        CHECK_OK(proto::Unmarshal(plaintext, &action));
         if (this->ignore > 0) {
           this->ignore--;
           return;
         }
+        if (this->handle_stream_action(request, plaintext, verifier.get()))
+          return;
+        ::tesla::carserver::Action action;
+        CHECK_OK(proto::Unmarshal(plaintext, &action));
         if (this->mute && action.action_msg.vehicleAction.vehicle_action_msg.getVehicleData.has_getTirePressureState)
           return;
+        this->infotainment_get_states++;
         auto response = std::make_unique<::tesla::carserver::Response>();
         response->has_actionStatus = true;
-        if (action.action_msg.vehicleAction.vehicle_action_msg.getVehicleData.has_getChargeState)
-          response->actionStatus.result = CarServer_OperationStatus_E_OPERATIONSTATUS_ERROR;  // it refuses this one
+        if (action.action_msg.vehicleAction.vehicle_action_msg.getVehicleData.has_getChargeState) {
+          if (this->charge_ok) {
+            response->response_msg.vehicleData.has_charge_state = true;
+            response->response_msg.vehicleData.charge_state.has_charging_state = true;
+            response->response_msg.vehicleData.charge_state.charging_state.which_type =
+                this->car_charging ? CarServer_ChargeState_ChargingState_Charging_tag
+                                   : CarServer_ChargeState_ChargingState_Stopped_tag;
+          } else {
+            response->actionStatus.result = CarServer_OperationStatus_E_OPERATIONSTATUS_ERROR;  // it refuses this one
+          }
+        }
+        if (action.action_msg.vehicleAction.vehicle_action_msg.getVehicleData.has_getClimateState &&
+            this->car_climate_on) {
+          response->response_msg.vehicleData.has_climate_state = true;
+          response->response_msg.vehicleData.climate_state.which_optional_is_climate_on =
+              CarServer_ClimateState_is_climate_on_tag;
+          response->response_msg.vehicleData.climate_state.optional_is_climate_on.is_climate_on = true;
+        }
         response->which_response_msg = CarServer_Response_vehicleData_tag;
         universal::SetProtobufMessageAsBytes(&reply, proto::Marshal(*response).first);
       } else {
@@ -285,6 +314,176 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
     universal::SetDomain(&msg.has_to_destination, &msg.to_destination, UniversalMessage_Domain_DOMAIN_BROADCAST);
     universal::SetProtobufMessageAsBytes(&msg, ::tesla::proto::Marshal(from_vcsec).first);
     this->send_frame(msg);
+  }
+
+  static uint32_t sub_mask_from(const Stream_VehicleDataSubscription &sub) {
+    uint32_t mask = 0;
+    if (sub.charge_state_max_update_rate_ms > 0) mask |= stream_proto::category_bit(StateCategory::Charge);
+    if (sub.climate_state_max_update_rate_ms > 0) mask |= stream_proto::category_bit(StateCategory::Climate);
+    if (sub.drive_state_max_update_rate_ms > 0) mask |= stream_proto::category_bit(StateCategory::Drive);
+    if (sub.location_state_max_update_rate_ms > 0) mask |= stream_proto::category_bit(StateCategory::Location);
+    if (sub.closures_state_max_update_rate_ms > 0) mask |= stream_proto::category_bit(StateCategory::Closures);
+    if (sub.charge_schedule_state_max_update_rate_ms > 0)
+      mask |= stream_proto::category_bit(StateCategory::ChargeSchedule);
+    if (sub.preconditioning_schedule_state_max_update_rate_ms > 0)
+      mask |= stream_proto::category_bit(StateCategory::PreconditioningSchedule);
+    return mask;
+  }
+
+  static uint32_t ack_mask_from(const Stream_VehicleDataAck &ack) {
+    uint32_t mask = 0;
+    if (ack.has_charge_state) mask |= stream_proto::category_bit(StateCategory::Charge);
+    if (ack.has_climate_state) mask |= stream_proto::category_bit(StateCategory::Climate);
+    if (ack.has_closures_state) mask |= stream_proto::category_bit(StateCategory::Closures);
+    if (ack.has_drive_state) mask |= stream_proto::category_bit(StateCategory::Drive);
+    if (ack.has_location_state) mask |= stream_proto::category_bit(StateCategory::Location);
+    if (ack.has_charge_schedule_state) mask |= stream_proto::category_bit(StateCategory::ChargeSchedule);
+    if (ack.has_preconditioning_schedule_state)
+      mask |= stream_proto::category_bit(StateCategory::PreconditioningSchedule);
+    return mask;
+  }
+
+  void send_stream_encrypted(ByteView plaintext) {
+    namespace universal = ::tesla::universal;
+    namespace proto = ::tesla::proto;
+    std::lock_guard<std::mutex> lock(this->stream_mutex);
+    if (this->stream_uuid.empty())
+      return;
+    auto it = this->verifiers.find(::tesla::protocol::DomainInfotainment);
+    if (it == this->verifiers.end() || it->second == nullptr)
+      return;
+    universal::RoutableMessage msg;
+    universal::SetRoutingAddress(&msg.has_to_destination, &msg.to_destination, this->stream_addr);
+    universal::SetDomain(&msg.has_from_destination, &msg.from_destination, ::tesla::protocol::DomainInfotainment);
+    proto::SetBytes(msg.request_uuid, this->stream_uuid);
+    universal::SetProtobufMessageAsBytes(&msg, plaintext);
+    CHECK_OK(it->second->Encrypt(&msg, this->stream_request_id, ++this->stream_counter));
+    this->send_frame(msg);
+  }
+
+  void push_stream_vehicle_data(uint32_t group_mask) {
+    auto response = std::make_unique<::tesla::carserver::Response>();
+    response->which_response_msg = CarServer_Response_vehicleData_tag;
+    auto &vd = response->response_msg.vehicleData;
+    const google_protobuf_Timestamp ts{1700000000 + int64_t(++this->stream_ts), 0};
+    if (group_mask & stream_proto::category_bit(StateCategory::Charge)) {
+      vd.has_charge_state = true;
+      vd.charge_state.has_timestamp = true;
+      vd.charge_state.timestamp = ts;
+      vd.charge_state.has_charging_state = true;
+      vd.charge_state.charging_state.which_type = this->car_charging
+                                                      ? CarServer_ChargeState_ChargingState_Charging_tag
+                                                      : CarServer_ChargeState_ChargingState_Stopped_tag;
+      vd.charge_state.which_optional_battery_level = CarServer_ChargeState_battery_level_tag;
+      vd.charge_state.optional_battery_level.battery_level = 82;
+    }
+    if (group_mask & stream_proto::category_bit(StateCategory::Climate)) {
+      vd.has_climate_state = true;
+      vd.climate_state.has_timestamp = true;
+      vd.climate_state.timestamp = ts;
+      vd.climate_state.which_optional_is_climate_on = CarServer_ClimateState_is_climate_on_tag;
+      vd.climate_state.optional_is_climate_on.is_climate_on = this->car_climate_on.load();
+    }
+    if (group_mask & stream_proto::category_bit(StateCategory::Closures)) {
+      vd.has_closures_state = true;
+      vd.closures_state.has_timestamp = true;
+      vd.closures_state.timestamp = ts;
+    }
+    if (group_mask & stream_proto::category_bit(StateCategory::Drive)) {
+      vd.has_drive_state = true;
+      vd.drive_state.has_timestamp = true;
+      vd.drive_state.timestamp = ts;
+    }
+    this->send_stream_encrypted(::tesla::proto::Marshal(*response).first);
+  }
+
+  void push_stream_ping(int32_t ping_id = 0) {
+    auto response = std::make_unique<::tesla::carserver::Response>();
+    response->which_response_msg = CarServer_Response_ping_tag;
+    response->response_msg.ping.ping_id = ping_id;
+    this->send_stream_encrypted(::tesla::proto::Marshal(*response).first);
+  }
+
+  bool handle_stream_action(const ::tesla::universal::RoutableMessage &request, ByteView plaintext,
+                            ::tesla::authentication::Verifier *verifier) {
+    namespace universal = ::tesla::universal;
+    namespace proto = ::tesla::proto;
+    proto::Message<Stream_Action> action;
+    if (proto::Unmarshal(plaintext, &action) != nullptr || !action.has_vehicleAction)
+      return false;
+    const auto &va = action.vehicleAction;
+    if (va.which_vehicle_action_msg == Stream_VehicleAction_vehicleDataSubscription_tag) {
+      const uint32_t mask = sub_mask_from(va.vehicle_action_msg.vehicleDataSubscription);
+      {
+        std::lock_guard<std::mutex> lock(this->mutex);
+        this->sub_masks.push_back(mask);
+      }
+      const auto addr = proto::GetBytes(request.from_destination.sub_destination.routing_address);
+      const auto uuid = proto::GetBytes(request.uuid);
+      if (this->on_subscribe && this->on_subscribe())
+        return true;
+      if (this->reject_stream) {
+        proto::Message<Stream_Response> resp;
+        resp.has_vehicle_data_subscription_response = true;
+        proto::SetString(resp.vehicle_data_subscription_response.error, "not supported");
+        universal::RoutableMessage reply;
+        universal::SetRoutingAddress(&reply.has_to_destination, &reply.to_destination, addr);
+        universal::SetDomain(&reply.has_from_destination, &reply.from_destination,
+                             ::tesla::protocol::DomainInfotainment);
+        proto::SetBytes(reply.request_uuid, uuid);
+        universal::SetProtobufMessageAsBytes(&reply, proto::Marshal(resp).first);
+        CHECK_OK(verifier->Encrypt(&reply, ::tesla::authentication::RequestID(request), 1));
+        this->send_frame(reply);
+        return true;
+      }
+      uint32_t unacked = 0;
+      {
+        std::lock_guard<std::mutex> lock(this->stream_mutex);
+        this->stream_addr.assign(addr.begin(), addr.end());
+        this->stream_uuid.assign(uuid.begin(), uuid.end());
+        this->stream_request_id = ::tesla::authentication::RequestID(request);
+        this->stream_counter = 0;
+        unacked = mask & ~this->stream_acked_mask;
+      }
+      // Handshake: actionStatus = OK (0a00) + empty VehicleDataSubscriptionResponse (3200)
+      this->send_stream_encrypted(bytes{0x0a, 0x00});
+      this->send_stream_encrypted(bytes{0x32, 0x00});
+      if (unacked != 0 && !this->suppress_initial_push)
+        this->push_stream_vehicle_data(unacked);
+      return true;
+    }
+    if (va.which_vehicle_action_msg == Stream_VehicleAction_vehicleDataAck_tag) {
+      const uint32_t acked = ack_mask_from(va.vehicle_action_msg.vehicleDataAck);
+      {
+        std::lock_guard<std::mutex> lock(this->stream_mutex);
+        this->stream_acked_mask |= acked;
+        this->last_ack_mask = acked;
+      }
+      this->stream_acks++;
+      const auto now = go::Now();
+      if (this->last_ack.has_value())
+        this->longest_ack_gap = std::max(this->longest_ack_gap.load(), now - *this->last_ack);
+      this->last_ack = now;
+      return true;
+    }
+    if (va.which_vehicle_action_msg == Stream_VehicleAction_cancelVehicleDataSubscription_tag) {
+      {
+        std::lock_guard<std::mutex> lock(this->stream_mutex);
+        this->stream_uuid.clear();
+        this->stream_acked_mask = 0;
+      }
+      this->stream_cancels++;
+      universal::RoutableMessage reply;
+      universal::SetRoutingAddress(&reply.has_to_destination, &reply.to_destination,
+                                   proto::GetBytes(request.from_destination.sub_destination.routing_address));
+      universal::SetDomain(&reply.has_from_destination, &reply.from_destination, ::tesla::protocol::DomainInfotainment);
+      proto::SetBytes(reply.request_uuid, proto::GetBytes(request.uuid));
+      universal::SetProtobufMessageAsBytes(&reply, bytes{0x0a, 0x00});
+      CHECK_OK(verifier->Encrypt(&reply, ::tesla::authentication::RequestID(request), 1));
+      this->send_frame(reply);
+      return true;
+    }
+    return false;
   }
 
   error WriteCharacteristic(const Context &, ByteView data) override {
@@ -340,14 +539,24 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
   std::map<::tesla::universal::Domain, std::shared_ptr<::tesla::authentication::NativeECDHKey>> keys;
   std::map<::tesla::universal::Domain, std::unique_ptr<::tesla::authentication::Verifier>> verifiers;
   bytes incoming;
-  std::mutex mutex;
-  std::atomic<bool> paired, deaf{false}, asleep{false}, locked{false};
+  std::mutex mutex, stream_mutex;
+  std::atomic<bool> paired, deaf{false}, asleep{false}, locked{false}, port_open{false};
+  std::atomic<bool> charge_ok{false}, car_charging{false}, car_climate_on{false};
+  std::function<bool()> on_subscribe;  // returns true to leave the request without an answer
+  std::optional<go::Time> last_ack;    // worker's thread only
+  std::atomic<go::Duration> longest_ack_gap{go::Duration::zero()};
+  std::atomic<bool> reject_stream{false}, suppress_initial_push{false};
   std::atomic<bool> mute{false};  // no answer when asked for the tire pressure
   std::atomic<int> ignore{0};  // how many of the next requests to infotainment get no answer
-  std::atomic<int> polls{0}, commands{0}, body_reads{0};
+  std::atomic<int> polls{0}, commands{0}, body_reads{0}, infotainment_get_states{0};
+  std::atomic<int> stream_acks{0}, stream_cancels{0}, stream_ts{0};
+  std::atomic<uint32_t> last_ack_mask{0};
   bool connected{false};
   int connects{0}, car_keys{0};
   std::optional<BodyStatus> body;
+  std::vector<uint32_t> sub_masks;
+  bytes stream_addr, stream_uuid, stream_request_id;
+  uint32_t stream_counter{0}, stream_acked_mask{0};
   std::map<StateCategory, std::shared_ptr<const VehicleData>> data;
   std::map<StateCategory, int> reads;
   std::vector<StateCategory> order;
@@ -948,4 +1157,500 @@ TEST(WorkerBroadcastDoesNotWakeSleepingCar) {
   CHECK(car.asleep.load());
   CHECK(car.commands == 0);
   CHECK(car.reads.empty());
+}
+
+TEST(StreamRatesDependOnTheGroup) {
+  using stream_proto::category_bit;
+  ::tesla::proto::Message<Stream_Action> action;
+  const uint32_t mask = category_bit(StateCategory::Charge) | category_bit(StateCategory::Climate);
+  REQUIRE(::tesla::proto::Unmarshal(stream_proto::encode_vehicle_data_subscription(600, 30, mask), &action) == nullptr);
+  const auto &sub = action.vehicleAction.vehicle_action_msg.vehicleDataSubscription;
+  CHECK(sub.charge_state_max_update_rate_ms == 1000);
+  CHECK(sub.climate_state_max_update_rate_ms == 2000);
+  CHECK(sub.drive_state_max_update_rate_ms == 0);  // not subscribed
+}
+
+TEST(WorkerStagedStreamSubscribesWithoutMtuOverflow) {
+  FakeCar car;
+  car.charge_ok = true;
+  car.car_charging = true;
+  car.worker.streaming = true;
+  car.worker.fast_time = ms(1);
+  car.worker.body.interval = car.worker.body.charging_interval = ms(200);
+  car.worker.stream_keepalive_interval = ms(500);
+  car.worker.stream_renew_after = go::hours(1);
+  car.worker.stream_silence_timeout = go::hours(1);
+  for (auto &group : car.worker.groups)
+    group.enabled = false;
+  for (const auto cat : {StateCategory::Charge, StateCategory::Climate, StateCategory::Closures, StateCategory::Drive})
+    car.worker.groups[size_t(cat)] = {
+        .interval = go::hours(1), .charging_interval = go::hours(1), .fast = true, .enabled = true, .last = {}};
+  car.worker.groups[size_t(StateCategory::TirePressure)] = {
+      .interval = ms(40), .charging_interval = ms(40), .fast = false, .enabled = true, .last = {}};
+
+  const uint32_t b_charge = stream_proto::category_bit(StateCategory::Charge);
+  const uint32_t b_climate = stream_proto::category_bit(StateCategory::Climate);
+  const uint32_t b_closures = stream_proto::category_bit(StateCategory::Closures);
+  const uint32_t b_drive = stream_proto::category_bit(StateCategory::Drive);
+  const std::vector<uint32_t> expected = {
+      b_charge,
+      b_charge | b_climate,
+      b_charge | b_climate | b_closures,
+      b_charge | b_climate | b_closures | b_drive,
+  };
+  CHECK(car.wait([&] { return car.sub_masks.size() >= 4 && car.stream_acks >= 4; }));
+  {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    CHECK(car.sub_masks == expected);
+    CHECK(car.data[StateCategory::Charge] != nullptr &&
+          car.data[StateCategory::Charge]->charge_state.optional_battery_level.battery_level == 82);
+  }
+  CHECK(car.stream_cancels == 0);
+
+  // Streamed groups suppress GetState polling while non-streamable TirePressure still polls
+  const int tp_before = [&] {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    return car.reads[StateCategory::TirePressure];
+  }();
+  const int charge_before = [&] {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    return car.reads[StateCategory::Charge];
+  }();
+  CHECK(car.wait([&] { return car.reads[StateCategory::TirePressure] >= tp_before + 2; }));
+  {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    CHECK(car.reads[StateCategory::Charge] == charge_before);
+  }
+
+  // Incremental push updates the entity and sends an ACK
+  const int acks_before = car.stream_acks;
+  car.push_stream_vehicle_data(b_charge);
+  CHECK(car.wait([&] { return car.reads[StateCategory::Charge] == charge_before + 1 && car.stream_acks > acks_before; }));
+}
+
+TEST(WorkerStreamKeepaliveRenewalAndSilenceRecovery) {
+  FakeCar car;
+  car.charge_ok = true;
+  car.car_climate_on = true;
+  car.worker.streaming = true;
+  car.worker.fast_time = ms(1);
+  car.worker.body.interval = car.worker.body.charging_interval = ms(300);
+  car.worker.stream_keepalive_interval = ms(40);
+  car.worker.stream_renew_after = ms(160);
+  car.worker.stream_silence_timeout = go::hours(1);
+  for (auto &group : car.worker.groups)
+    group.enabled = false;
+  car.worker.groups[size_t(StateCategory::Climate)] = {
+      .interval = go::hours(1), .charging_interval = go::hours(1), .fast = false, .enabled = true, .last = {}};
+
+  // Initial subscribe + periodic 4s keepalives + in-place renewal without Cancel
+  CHECK(car.wait([&] { return car.sub_masks.size() >= 2 && car.stream_acks >= 4; }));
+  CHECK(car.stream_cancels == 0);
+
+  // Response.ping triggers an immediate VehicleDataAck
+  const int acks_before = car.stream_acks;
+  car.push_stream_ping(1);
+  CHECK(car.wait([&] { return car.stream_acks > acks_before; }));
+
+  // Silence timeout restarts staged subscription cleanly
+  car.worker.stream_renew_after = go::hours(1);
+  car.worker.stream_silence_timeout = ms(80);
+  const size_t subs_before = [&] {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    return car.sub_masks.size();
+  }();
+  CHECK(car.wait([&] { return car.sub_masks.size() > subs_before; }));
+}
+
+TEST(WorkerStreamCancelsWhenIdleForSleep) {
+  FakeCar car;
+  car.asleep = true;
+  car.charge_ok = true;
+  car.car_charging = false;
+  car.car_climate_on = false;
+  car.worker.streaming = true;
+  car.worker.fast_time = ms(40);
+  car.worker.stream_change_duration = ms(160);
+  car.worker.body.interval = car.worker.body.charging_interval = go::hours(1);
+  car.worker.stream_keepalive_interval = ms(40);
+  car.worker.stream_renew_after = go::hours(1);
+  car.worker.stream_silence_timeout = go::hours(1);
+  for (auto &group : car.worker.groups)
+    group.enabled = false;
+  car.worker.groups[size_t(StateCategory::Climate)] = {
+      .interval = go::hours(1), .charging_interval = go::hours(1), .fast = false, .enabled = true, .last = {}};
+
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  CHECK(car.sub_masks.empty());
+  car.asleep = false;
+  BodyStatus awake{};
+  awake.vehicleSleepStatus = VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_AWAKE;
+  car.send_vcsec_broadcast(awake);
+
+  // Streams past fast_poll_time for stream_change_duration after waking, then cancels automatically when idle
+  CHECK(car.wait([&] { return car.sub_masks.size() == 1 && car.stream_acks >= 1; }));
+  std::this_thread::sleep_for(ms(70));
+  CHECK(car.stream_cancels == 0);
+  CHECK(car.wait([&] { return car.stream_cancels == 1; }));
+
+  // Keepalive stops completely after cancel and does not restart fast polling
+  const int acks_after = car.stream_acks;
+  const int bodies_after = car.body_reads;
+  std::this_thread::sleep_for(ms(120));
+  CHECK(car.stream_acks == acks_after);
+  CHECK(car.body_reads == bodies_after);
+}
+
+TEST(WorkerStreamResubscribesAfterReconnect) {
+  FakeCar car;
+  car.charge_ok = true;
+  car.car_charging = true;
+  car.worker.streaming = true;
+  car.worker.fast_time = ms(1);
+  car.worker.body.interval = car.worker.body.charging_interval = ms(200);
+  car.worker.stream_keepalive_interval = ms(500);
+  car.worker.stream_renew_after = go::hours(1);
+  car.worker.stream_silence_timeout = go::hours(1);
+  for (auto &group : car.worker.groups)
+    group.enabled = false;
+  car.worker.groups[size_t(StateCategory::Charge)] = {
+      .interval = go::hours(1), .charging_interval = go::hours(1), .fast = false, .enabled = true, .last = {}};
+
+  REQUIRE(car.wait([&] { return car.sub_masks.size() == 1 && car.stream_acks >= 1; }));
+  car.worker.link_down();
+  std::this_thread::sleep_for(ms(30));
+  car.worker.link_up(247);
+  CHECK(car.wait([&] { return car.sub_masks.size() >= 2 && car.stream_acks >= 2; }));
+}
+
+TEST(WorkerStreamRejectionFallsBackToPolling) {
+  FakeCar car;
+  car.charge_ok = true;
+  car.car_charging = true;
+  car.reject_stream = true;
+  car.worker.streaming = true;
+  car.worker.fast_time = ms(1);
+  car.worker.body.interval = car.worker.body.charging_interval = ms(30);
+  car.worker.stream_retry_delay = go::hours(1);
+  for (auto &group : car.worker.groups)
+    group.enabled = false;
+  car.worker.groups[size_t(StateCategory::Charge)] = {
+      .interval = ms(30), .charging_interval = ms(30), .fast = false, .enabled = true, .last = {}};
+
+  CHECK(car.wait([&] { return car.sub_masks.size() == 1; }));
+  const int gets_before = car.infotainment_get_states;
+  CHECK(car.wait([&] { return car.infotainment_get_states >= gets_before + 2; }));
+  CHECK(car.poll_error.empty());
+}
+
+namespace {
+
+BodyStatus awake_status(bool locked) {
+  BodyStatus status{};
+  status.vehicleSleepStatus = VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_AWAKE;
+  status.vehicleLockState = locked ? VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED
+                                   : VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_UNLOCKED;
+  return status;
+}
+
+/// Streams one group, and does nothing else unless a test asks for it.
+void stream_only(FakeCar &car, StateCategory category, go::Duration interval = go::hours(1)) {
+  car.charge_ok = true;
+  car.worker.streaming = true;
+  car.worker.fast_time = ms(1);
+  car.worker.body.interval = car.worker.body.charging_interval = go::hours(1);
+  car.worker.stream_keepalive_interval = ms(40);
+  car.worker.stream_renew_after = go::hours(1);
+  car.worker.stream_silence_timeout = go::hours(1);
+  for (auto &group : car.worker.groups)
+    group.enabled = false;
+  car.worker.groups[size_t(category)] = {
+      .interval = interval, .charging_interval = interval, .fast = false, .enabled = true, .last = {}};
+}
+
+}  // namespace
+
+TEST(WorkerBroadcastDuringTheCooldownIsNotLost) {
+  FakeCar car;
+  car.worker.broadcast_cooldown = ms(100);
+  car.worker.fast_time = ms(1);
+  car.worker.body.interval = car.worker.body.charging_interval = go::hours(1);
+  for (auto &group : car.worker.groups)
+    group.enabled = false;
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  std::this_thread::sleep_for(ms(30));
+
+  const auto shows = [&](VCSEC_VehicleLockState_E state) {
+    return car.wait([&] { return car.body->vehicleLockState == state; });
+  };
+  car.locked = true;
+  car.send_vcsec_broadcast(awake_status(true));
+  REQUIRE(shows(VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED));
+  const int before = car.body_reads;
+  car.locked = false;
+  car.send_vcsec_broadcast(awake_status(false));
+  std::this_thread::sleep_for(ms(40));
+  CHECK(car.body_reads == before);  // it waits
+  CHECK(shows(VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_UNLOCKED));
+}
+
+TEST(WorkerBroadcastWaitsForTheRetryDelay) {
+  std::atomic<int> handshakes{0};
+  FakeCar car({}, {}, false, [&](const FakeCar::Message &request, FakeCar::Message &) {
+    handshakes += request.which_payload == UniversalMessage_RoutableMessage_session_info_request_tag;
+  });
+  car.worker.unpaired_interval = car.worker.body.interval = go::hours(1);
+  car.worker.body.fast = false;
+  car.worker.broadcast_cooldown = ms(10);
+  std::this_thread::sleep_for(ms(200));
+  const int before = handshakes;
+  CHECK(before > 0);
+  for (int i = 0; i < 5; i++) {
+    car.send_vcsec_broadcast(awake_status(false));
+    std::this_thread::sleep_for(ms(20));
+  }
+  CHECK(handshakes == before);
+}
+
+TEST(WorkerStreamSurvivesABroadcastDuringACommand) {
+  FakeCar *self = nullptr;
+  std::atomic<bool> armed{false};
+  FakeCar car({}, {}, true, [&](const FakeCar::Message &request, FakeCar::Message &) {
+    if (::tesla::universal::ToDomain(request) != ::tesla::protocol::DomainVCSEC ||
+        ::tesla::universal::GetSignatureData(request) == nullptr || !armed.exchange(false))
+      return;
+    self->locked = true;
+    self->send_vcsec_broadcast(awake_status(true));  // before the answer to the command
+  });
+  self = &car;
+  car.car_charging = true;
+  stream_only(car, StateCategory::Charge);
+  REQUIRE(car.wait([&] { return car.stream_acks >= 2; }));
+
+  armed = true;
+  CHECK(car.worker.send({"Lock", Target::BODY, LOCK}));
+  CHECK(car.wait([&] { return car.body->vehicleLockState == VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED; }));
+  std::this_thread::sleep_for(ms(50));
+  CHECK(car.stream_cancels == 0);
+  std::lock_guard<std::mutex> lock(car.mutex);
+  CHECK(car.sub_masks.size() == 1);
+}
+
+TEST(WorkerStreamResumesRightAfterACommandInterruptsIt) {
+  FakeCar car;
+  car.car_charging = true;
+  stream_only(car, StateCategory::Charge);
+  car.worker.stream_retry_delay = go::hours(1);
+  std::atomic<bool> first{true};
+  car.on_subscribe = [&] {
+    if (!first.exchange(false))
+      return false;
+    car.worker.send({"Lock", Target::BODY, LOCK});
+    return true;
+  };
+  CHECK(car.wait([&] { return car.stream_acks >= 1; }));
+  CHECK(car.commands == 1 && car.stream_cancels == 0);
+}
+
+// The car ends a stream after 5 s without an ack, and an unanswered read takes longer than that
+TEST(WorkerStreamIsKeptAliveDuringASlowRead) {
+  FakeCar car;
+  car.car_charging = true;
+  car.mute = true;
+  stream_only(car, StateCategory::Charge);
+  REQUIRE(car.wait([&] { return car.stream_acks >= 1; }));
+  car.worker.groups[size_t(StateCategory::TirePressure)] = {
+      .interval = ms(100), .charging_interval = ms(100), .fast = false, .enabled = true, .last = {}};
+  car.send_vcsec_broadcast(awake_status(true));  // to notice the new group
+  std::this_thread::sleep_for(ms(600));
+  CHECK(car.stream_acks >= 10);
+  CHECK(car.longest_ack_gap.load() < ms(80));  // of 40
+}
+
+// Pings keep coming while the pushes are too large to arrive
+TEST(WorkerStreamReadsAGroupThatIsNotPushed) {
+  FakeCar car;
+  car.car_charging = true;
+  stream_only(car, StateCategory::Charge, ms(60));
+  REQUIRE(car.wait([&] { return car.stream_acks >= 1; }));
+  const auto reads = [&] {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    return car.reads[StateCategory::Charge];
+  };
+  const int before = reads(), gets = car.infotainment_get_states;
+  for (int i = 0; i < 40; i++) {
+    car.push_stream_ping(i);
+    std::this_thread::sleep_for(ms(10));
+  }
+  CHECK(reads() >= before + 3);
+  CHECK(car.infotainment_get_states >= gets + 3 && car.stream_cancels == 0);
+}
+
+TEST(WorkerStreamReadsAGroupThatWasNeverPushed) {
+  FakeCar car;
+  car.car_charging = true;
+  car.suppress_initial_push = true;
+  stream_only(car, StateCategory::Charge, ms(20));
+  REQUIRE(car.wait([&] { return car.sub_masks.size() == 1; }));
+  const int gets = car.infotainment_get_states;
+  CHECK(car.wait([&] { return car.infotainment_get_states >= gets + 5; }));
+}
+
+TEST(WorkerStreamsForAWhileAfterTheBodyChanges) {
+  FakeCar car;
+  stream_only(car, StateCategory::Climate);
+  car.worker.stream_change_duration = ms(150);
+  car.worker.broadcast_cooldown = ms(1);
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  std::this_thread::sleep_for(ms(50));
+  const auto cancels = [&] { return car.wait([&] { return car.stream_cancels == int(car.sub_masks.size()); }); };
+  REQUIRE(cancels());  // of the short one after it connected, if any
+  size_t subs = car.sub_masks.size();
+
+  // The charge port stays open, but only opening it counts
+  car.port_open = true;
+  auto status = awake_status(false);
+  status.has_closureStatuses = true;
+  status.closureStatuses.chargePort = VCSEC_ClosureState_E_CLOSURESTATE_OPEN;
+  car.send_vcsec_broadcast(status);
+  CHECK(car.wait([&] { return car.sub_masks.size() == subs + 1; }));
+  std::this_thread::sleep_for(ms(70));
+  CHECK(car.stream_cancels == int(subs));
+  CHECK(cancels());
+  std::this_thread::sleep_for(ms(100));
+  CHECK(car.sub_masks.size() == subs + 1);
+
+  // Locks count too
+  car.locked = true;
+  status.vehicleLockState = VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED;
+  car.send_vcsec_broadcast(status);
+  CHECK(car.wait([&] { return car.sub_masks.size() == subs + 2; }));
+  CHECK(cancels());
+
+  // And what changed while the link was lost
+  car.worker.link_down();
+  REQUIRE(car.wait([&] { return !car.connected; }));
+  car.locked = false;
+  car.worker.link_up(247);
+  CHECK(car.wait([&] { return car.sub_masks.size() == subs + 3; }));
+  std::this_thread::sleep_for(ms(70));
+  CHECK(car.stream_cancels == int(subs + 2));
+  CHECK(cancels());
+}
+
+TEST(WorkerStreamDoesNotRestartForAnIdleCarAfterReconnect) {
+  FakeCar car;
+  car.asleep = true;
+  stream_only(car, StateCategory::Climate);
+  car.worker.fast_time = {};  // it streams during that too
+  car.worker.stream_change_duration = ms(100);
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  car.asleep = false;
+  car.send_vcsec_broadcast(awake_status(false));
+  REQUIRE(car.wait([&] { return car.stream_cancels == 1; }));
+
+  car.worker.link_down();
+  REQUIRE(car.wait([&] { return !car.connected; }));
+  car.worker.link_up(247);
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  std::this_thread::sleep_for(ms(100));
+  std::lock_guard<std::mutex> lock(car.mutex);
+  CHECK(car.sub_masks.size() == 1);
+}
+
+// Otherwise the retry delay of the old subscription would hold back the new one, in a busy loop
+TEST(WorkerStreamRenewsAfterAnErrorOnTheOldSubscription) {
+  namespace universal = ::tesla::universal;
+  FakeCar car;
+  car.car_charging = true;
+  stream_only(car, StateCategory::Charge);
+  car.worker.stream_retry_delay = go::hours(1);
+  car.worker.stream_renew_after = ms(100);
+  std::atomic<int> subscribes{0};
+  car.on_subscribe = [&] {
+    if (++subscribes != 2)
+      return false;
+    car.worker.stream_renew_after = go::hours(1);
+    universal::RoutableMessage fault;
+    universal::SetRoutingAddress(&fault.has_to_destination, &fault.to_destination, car.stream_addr);
+    universal::SetDomain(&fault.has_from_destination, &fault.from_destination, ::tesla::protocol::DomainInfotainment);
+    ::tesla::proto::SetBytes(fault.request_uuid, car.stream_uuid);
+    fault.has_signedMessageStatus = true;
+    fault.signedMessageStatus.operation_status = UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR;
+    fault.signedMessageStatus.signed_message_fault = UniversalMessage_MessageFault_E_MESSAGEFAULT_ERROR_INTERNAL;
+    car.send_frame(fault);
+    return false;
+  };
+  CHECK(car.wait([&] { return subscribes == 3; }));  // it starts again right away
+  std::this_thread::sleep_for(ms(50));
+  CHECK(subscribes == 3);
+}
+
+TEST(WorkerStreamReadsAfterACommandDespiteAnOlderPush) {
+  FakeCar *self = nullptr;
+  std::atomic<bool> armed{false};
+  FakeCar car({}, {}, true, [&](const FakeCar::Message &request, FakeCar::Message &) {
+    if (::tesla::universal::ToDomain(request) != ::tesla::protocol::DomainVCSEC ||
+        ::tesla::universal::GetSignatureData(request) == nullptr || !armed.exchange(false))
+      return;
+    self->push_stream_vehicle_data(stream_proto::category_bit(StateCategory::Charge));  // still charging
+    self->car_charging = false;
+  });
+  self = &car;
+  car.car_charging = true;
+  stream_only(car, StateCategory::Charge);
+  REQUIRE(car.wait([&] { return car.stream_acks >= 1; }));
+  armed = true;
+  CHECK(car.worker.send({"Stop charging", Target::BODY, LOCK, StateCategory::Charge}));
+  CHECK(car.wait([&] {
+    return car.data[StateCategory::Charge]->charge_state.charging_state.which_type ==
+           CarServer_ChargeState_ChargingState_Stopped_tag;
+  }));
+}
+
+TEST(WorkerStreamAcknowledgesSeveralPushesAtOnce) {
+  FakeCar car;
+  car.car_charging = true;
+  stream_only(car, StateCategory::Charge);
+  car.worker.groups[size_t(StateCategory::Climate)] = car.worker.groups[size_t(StateCategory::Charge)];
+  car.worker.stream_keepalive_interval = go::hours(1);
+  car.worker.stream_renew_after = ms(200);
+  const uint32_t charge = stream_proto::category_bit(StateCategory::Charge);
+  const uint32_t climate = stream_proto::category_bit(StateCategory::Climate);
+  std::atomic<int> subscribes{0}, acks{0};
+  car.on_subscribe = [&] {
+    if (++subscribes == 3) {  // the first two added the groups
+      car.worker.stream_renew_after = go::hours(1);
+      acks = car.stream_acks.load();
+      car.push_stream_vehicle_data(charge);
+      car.push_stream_vehicle_data(climate);
+    }
+    return false;
+  };
+  CHECK(car.wait([&] { return subscribes == 3 && car.stream_acks > acks; }));
+  std::this_thread::sleep_for(ms(50));
+  CHECK(car.stream_acks == acks + 1);
+  CHECK(car.last_ack_mask == (charge | climate));
+}
+
+TEST(WorkerStreamKeepsAPushThatArrivesDuringRenewal) {
+  FakeCar car;
+  car.car_charging = true;
+  stream_only(car, StateCategory::Charge);
+  car.worker.stream_keepalive_interval = go::hours(1);  // the timer would pick it up too
+  car.worker.stream_renew_after = ms(100);
+  std::atomic<int> subscribes{0};
+  car.on_subscribe = [&] {
+    if (++subscribes == 2) {
+      car.worker.stream_renew_after = go::hours(1);
+      car.car_charging = false;
+      car.push_stream_vehicle_data(stream_proto::category_bit(StateCategory::Charge));
+    }
+    return false;
+  };
+  CHECK(car.wait([&] {
+    const auto &charge = car.data[StateCategory::Charge];
+    return charge != nullptr &&
+           charge->charge_state.charging_state.which_type == CarServer_ChargeState_ChargingState_Stopped_tag;
+  }));
 }

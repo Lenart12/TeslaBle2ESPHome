@@ -2,8 +2,8 @@
 // Port of internal/dispatcher/dispatcher.go. Cache and LoadCache are not ported, because there is no session cache.
 // Tesla runs a listener goroutine. Here the thread that waits for a response handles incoming messages meanwhile (see
 // go::Pump), which saves a task's stack per car. All methods have to be called from that one thread.
-// Deviation from upstream: SetBroadcastHandler() forwards plaintext VCSEC -> DOMAIN_BROADCAST messages instead of
-// dropping them.
+// Deviations from upstream: SetBroadcastHandler() forwards plaintext VCSEC -> DOMAIN_BROADCAST messages instead of
+// dropping them. SetTimer() does work on time while a caller waits for a response.
 
 #include <functional>
 #include <map>
@@ -40,6 +40,8 @@ class sender : public go::Pump {
   virtual void SetMaxLatency(go::Duration latency) = 0;
   /// Called for plaintext VCSEC broadcasts addressed to DOMAIN_BROADCAST. (Deviation from upstream.)
   virtual void SetBroadcastHandler(BroadcastHandler) {}
+  /// Fires the timer from whichever call is waiting. It has to outlive those calls. (Deviation from upstream.)
+  virtual void SetTimer(go::Timer *) {}
 };
 
 /// Dispatcher objects send (encrypted) messages to a vehicle and route incoming messages to the appropriate receiver
@@ -64,12 +66,14 @@ class Dispatcher : public sender {
   ReceiverResult RequestSessionInfo(const go::Context &ctx, universal::Domain domain);
   void ClearSessions() override { this->sessions.clear(); }
   ByteView RemotePublicKey(universal::Domain domain) const override;
-  // Deviation from upstream.
+  // Deviations from upstream.
   void SetBroadcastHandler(BroadcastHandler handler) override { this->onBroadcast = std::move(handler); }
+  void SetTimer(go::Timer *value) override { this->timer = value; }
 
   // go::Pump
   bool ProcessNext() override;
   bool Pending() const override { return this->listening && this->conn->Receive().HasItems(); }
+  go::Time WakeAt() const override { return this->timer != nullptr ? this->timer->WakeAt() : go::Time::max(); }
 
   void closeHandler(receiver *recv) { this->handlers.erase(recv->key); }
 
@@ -81,6 +85,7 @@ class Dispatcher : public sender {
   std::map<universal::Domain, std::unique_ptr<session>> sessions;
   std::map<receiverKey, receiver *> handlers;
   BroadcastHandler onBroadcast;  // Deviation from upstream.
+  go::Timer *timer{nullptr};     // Deviation from upstream.
 
  protected:
   /// Returns true if the caller should retry.

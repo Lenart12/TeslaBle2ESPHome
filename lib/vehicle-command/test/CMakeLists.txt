@@ -29,7 +29,8 @@ file(GLOB_RECURSE SOURCES CONFIGURE_DEPENDS ${LIB}/go/*.cpp ${LIB}/internal/*.cp
      ${LIB}/nanopb/*.c)
 # The worker doesn't need ESPHome, so it is tested here too
 set(CAR_WORKER ${LIB}/../car_worker)
-file(GLOB TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp ${LIB}/../../tests/*.cpp ${CAR_WORKER}/car_worker.cpp)
+file(GLOB TESTS CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/*.cpp ${LIB}/../../tests/*.cpp ${CAR_WORKER}/car_worker.cpp
+     ${CAR_WORKER}/stream.pb.c)
 add_executable(vehicle_command_test ${SOURCES} ${TESTS})
 target_include_directories(vehicle_command_test PRIVATE ${LIB} ${LIB}/nanopb ${LIB}/pkg/protocol/protobuf ${CAR_WORKER}
                                                         ${CMAKE_CURRENT_SOURCE_DIR})

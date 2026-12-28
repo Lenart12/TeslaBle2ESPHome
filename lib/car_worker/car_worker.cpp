@@ -1,6 +1,10 @@
 #include "car_worker.h"
 
+#include <algorithm>
+#include <chrono>
+
 #include "go/log.h"
+#include "stream_proto.h"
 
 namespace esphome::tesla_ble {
 
@@ -39,6 +43,39 @@ static bool body_status_differs(const BodyStatus &a, const BodyStatus &b) {
          ca.rearDriverDoor != cb.rearDriverDoor || ca.rearPassengerDoor != cb.rearPassengerDoor ||
          ca.rearTrunk != cb.rearTrunk || ca.frontTrunk != cb.frontTrunk || ca.chargePort != cb.chargePort ||
          ca.tonneau != cb.tonneau;
+}
+
+static bool is_body_active(const BodyStatus &status) {
+  if (status.userPresence == VCSEC_UserPresence_E_VEHICLE_USER_PRESENCE_PRESENT)
+    return true;
+  if (!status.has_closureStatuses)
+    return false;
+  const auto &c = status.closureStatuses;
+  const auto open = [](VCSEC_ClosureState_E s) { return s == VCSEC_ClosureState_E_CLOSURESTATE_OPEN; };
+  // Exclude chargePort: a plugged-in car that finished charging leaves the charge port open while sleeping.
+  return open(c.frontDriverDoor) || open(c.frontPassengerDoor) || open(c.rearDriverDoor) ||
+         open(c.rearPassengerDoor) || open(c.rearTrunk) || open(c.frontTrunk) || open(c.tonneau);
+}
+
+static bool is_climate_active(const CarServer_ClimateState &c) {
+  return (c.which_optional_is_climate_on == CarServer_ClimateState_is_climate_on_tag &&
+          c.optional_is_climate_on.is_climate_on) ||
+         (c.which_optional_is_preconditioning == CarServer_ClimateState_is_preconditioning_tag &&
+          c.optional_is_preconditioning.is_preconditioning) ||
+         (c.which_optional_is_front_defroster_on == CarServer_ClimateState_is_front_defroster_on_tag &&
+          c.optional_is_front_defroster_on.is_front_defroster_on) ||
+         (c.which_optional_is_rear_defroster_on == CarServer_ClimateState_is_rear_defroster_on_tag &&
+          c.optional_is_rear_defroster_on.is_rear_defroster_on) ||
+         (c.which_optional_cabin_overheat_protection_actively_cooling ==
+              CarServer_ClimateState_cabin_overheat_protection_actively_cooling_tag &&
+          c.optional_cabin_overheat_protection_actively_cooling.cabin_overheat_protection_actively_cooling);
+}
+
+static bool is_in_drive(const CarServer_DriveState &d) {
+  if (!d.has_shift_state)
+    return false;
+  const auto t = d.shift_state.which_type;
+  return t == CarServer_ShiftState_D_tag || t == CarServer_ShiftState_R_tag || t == CarServer_ShiftState_N_tag;
 }
 
 void CarWorker::link_up(int mtu) {
@@ -140,6 +177,10 @@ error CarWorker::prepare_key_() {
 /// Polls and runs commands until the link is gone. Every link gets new sessions.
 void CarWorker::serve_(const Context &link) {
   std::unique_ptr<Vehicle> vehicle;
+  struct StreamCleanup {
+    CarWorker *worker;
+    ~StreamCleanup() { worker->clear_stream_(); }
+  } stream_cleanup{this};
   error err = this->prepare_key_();
   if (err == nullptr)
     std::tie(vehicle, err) = vehicle::NewVehicle(&this->conn_, this->key_);
@@ -155,25 +196,45 @@ void CarWorker::serve_(const Context &link) {
     return;
   }
 
+  StreamTimer stream_timer(this, link, *vehicle);
+  vehicle->dispatcher->SetTimer(&stream_timer);
+
   int failures = 0;
   go::Time retry_at{};
   this->body.last.reset();
   this->broadcast_poll_at_.reset();
   this->broadcast_wake_.Clear();
+  this->stream_retry_at_ = {};
+  this->verified_ = false;
   while (true) {
-    // The library keeps a session even if the car doesn't know the key, and the next poll would mistake it for a good one
-    if (errors::Is(err, protocol::ErrKeyNotPaired))
-      vehicle->dispatcher->ClearSessions();
     // Created before looking at the queue, so that a command always cancels the poll or is seen first
     const auto poll = Context::WithCancel(link);
     this->set_poll_context_(poll);
-    const auto next = std::max(retry_at, this->next_poll_());
+    this->drain_stream_(link, *vehicle);
+    if (!this->pending_.has_value())
+      this->pending_ = this->operations_.TryRecv();
+    if (!this->pending_.has_value())
+      this->maintain_stream_(link, poll, *vehicle);
+    if (link.Err() != nullptr)
+      return;
+
+    // The library keeps a session even if the car doesn't know the key, and the next poll would mistake it for a good one
+    if (errors::Is(err, protocol::ErrKeyNotPaired))
+      vehicle->dispatcher->ClearSessions();
+    const auto poll_at = std::max(retry_at, this->next_poll_());
+    const auto wake_at = this->next_stream_wake_(poll_at);
+    const auto stream = this->stream_recv_;  // the timer may end the stream during the wait
+    auto &stream_ch = stream != nullptr ? stream->Recv() : this->no_stream_;
     if (!this->pending_.has_value()) {
-      if (Select(vehicle->dispatcher.get(), link.Done(), this->operations_, this->broadcast_wake_,
-                 After(next - go::Now())) == 0)
+      const int woke = Select(vehicle->dispatcher.get(), link.Done(), this->operations_, this->broadcast_wake_,
+                              stream_ch, After(wake_at - go::Now()));
+      if (woke == 0)
         return;
       this->broadcast_wake_.Clear();
+      this->drain_stream_(link, *vehicle);
       this->pending_ = this->operations_.TryRecv();
+      if (!this->pending_.has_value() && (woke == 2 || woke == 3 || (woke == 4 && go::Now() < poll_at)))
+        continue;
     }
 
     if (this->pending_.has_value()) {
@@ -186,6 +247,7 @@ void CarWorker::serve_(const Context &link) {
         this->events_->on_command_error(describe(this->pending_->name, lost ? ERR_LINK_LOST : err));
       }
       if (this->pending_->group.has_value()) {
+        this->drain_stream_(link, *vehicle);  // a push from before the command doesn't replace the read after it
         this->changed_ = this->pending_->group;
         this->groups[size_t(*this->changed_)].last.reset();
       }
@@ -236,14 +298,14 @@ error CarWorker::start_body_session_(const Context &ctx, Vehicle &vehicle) {
 }
 
 /// Asks again if the car doesn't answer. Only for what is harmless to repeat.
-error CarWorker::repeat_(const Context &ctx, go::Duration timeout, go::Duration pause,
+error CarWorker::repeat_(const Context &ctx, Vehicle &vehicle, go::Duration timeout, go::Duration pause,
                          const std::function<error(const Context &)> &ask) {
   while (true) {
     const auto attempt = Context::WithTimeout(ctx, timeout);
     const error err = ask(attempt);
     if (err == nullptr || is_refusal(err) || (attempt.Err() == nullptr && !protocol::MayHaveSucceeded(err)))
       return err;
-    if (Select(nullptr, ctx.Done(), After(pause)) == 0)
+    if (Select(vehicle.dispatcher.get(), ctx.Done(), After(pause)) == 0)
       return err;
   }
 }
@@ -265,7 +327,7 @@ error CarWorker::execute_(const Context &link, Vehicle &vehicle, const Operation
   const auto ctx = Context::WithTimeout(link, operation.deadline - go::Now());
   if (ctx.Err() != nullptr)
     return ERR_TOO_LATE;
-  if (error err = this->repeat_(ctx, this->answer_timeout, this->retry_delay, [&](const Context &attempt) {
+  if (error err = this->repeat_(ctx, vehicle, this->answer_timeout, this->retry_delay, [&](const Context &attempt) {
         return this->prepare_(attempt, vehicle, operation.target);
       }))
     return err;
@@ -280,7 +342,8 @@ error CarWorker::execute_(const Context &link, Vehicle &vehicle, const Operation
 error CarWorker::wait_for_infotainment_(const Context &ctx, Vehicle &vehicle) {
   if (this->infotainment_ready_)
     return nullptr;
-  const error err = this->repeat_(ctx, this->ready_timeout, {}, [&](const Context &attempt) { return vehicle.Ping(attempt); });
+  const error err = this->repeat_(ctx, vehicle, this->ready_timeout, {},
+                                  [&](const Context &attempt) { return vehicle.Ping(attempt); });
   if (err != nullptr && !is_refusal(err))
     return err;
   this->infotainment_ready_ = true;
@@ -312,9 +375,9 @@ go::Time CarWorker::next_poll_() const {
   if (this->broadcast_poll_at_.has_value())
     next = std::min(next, *this->broadcast_poll_at_);
   if (this->awake_) {
-    for (const auto &group : this->groups) {
-      if (group.enabled)
-        next = std::min(next, group.due(this->charging_, fast));
+    for (size_t i = 0; i < this->groups.size(); i++) {
+      if (this->groups[i].enabled)
+        next = std::min(next, this->group_due_(StateCategory(i)));
     }
   }
   return next;
@@ -332,7 +395,7 @@ error CarWorker::poll_(const Context &poll, Vehicle &vehicle, bool *reachable) {
   if (error err = this->start_body_session_(ctx, vehicle))
     return err;
   std::optional<BodyStatus> status;
-  if (error err = this->repeat_(ctx, this->answer_timeout, this->retry_delay, [&](const Context &attempt) {
+  if (error err = this->repeat_(ctx, vehicle, this->answer_timeout, this->retry_delay, [&](const Context &attempt) {
         auto [value, valueErr] = vehicle.BodyControllerState(attempt);
         status = std::move(value);
         return valueErr;
@@ -341,8 +404,11 @@ error CarWorker::poll_(const Context &poll, Vehicle &vehicle, bool *reachable) {
   if (!status.has_value())
     return protocol::ErrBadResponse;
   *reachable = true;
+  this->verified_ = true;
   this->lost_at_.reset();
   this->body.last = start;
+  // Also after waking up, but not on the first status, or when only the link was lost
+  const bool changed = this->last_body_status_.has_value() && body_status_differs(*status, *this->last_body_status_);
   this->last_body_status_ = *status;
   this->events_->on_body_status(&*status);
   this->set_connected_(true);
@@ -356,39 +422,42 @@ error CarWorker::poll_(const Context &poll, Vehicle &vehicle, bool *reachable) {
   if (!awake && this->awake_ && this->unknown_while_asleep)
     this->forget_groups_();
   this->awake_ = awake;
+  this->body_active_ = awake && is_body_active(*status);
   if (!awake) {  // the groups can't be read without waking it
-    this->charging_ = false;
+    this->charging_ = this->climate_active_ = this->in_drive_ = false;
+    this->stream_change_until_ = {};
     this->infotainment_ready_ = false;
+    this->clear_stream_();
     return nullptr;
   }
+  if (changed)
+    this->stream_change_until_ = go::Now() + this->stream_change_duration;
 
-  const bool fast = this->is_fast_polling_();
   const size_t first = this->changed_.has_value() ? size_t(*this->changed_) : 0;
   for (size_t n = 0; n < this->groups.size(); n++) {
     const size_t i = n == 0 ? first : n <= first ? n - 1 : n;
     auto &group = this->groups[i];
-    if (!group.enabled || group.due(this->charging_, fast) > start)
+    const auto category = StateCategory(i);
+    if (!group.enabled || this->group_due_(category) > start)
       continue;
     if (error sessionErr = vehicle.StartSession(ctx, {DomainInfotainment}))
       return sessionErr;
     if (error readyErr = this->wait_for_infotainment_(ctx, vehicle))
       return readyErr;
-    const auto category = StateCategory(i);
     std::shared_ptr<const VehicleData> data;
     const auto limit = Context::WithTimeout(ctx, 2 * this->answer_timeout + this->retry_delay);  // asks twice
-    const error dataErr = this->repeat_(limit, this->answer_timeout, this->retry_delay, [&](const Context &attempt) {
+    const auto read = [&](const Context &attempt) {
       auto [value, valueErr] = vehicle.GetState(attempt, category);
       data = std::move(value);
       return valueErr;
-    });
+    };
+    const error dataErr = this->repeat_(limit, vehicle, this->answer_timeout, this->retry_delay, read);
     if (dataErr != nullptr) {
       if (ctx.Err() != nullptr || (limit.Err() == nullptr && !is_refusal(dataErr)))
         return dataErr;
       LOG_INFO("No data for category %d: %s", int(i), dataErr->String().c_str());  // but the others may still work
     }
-    if (category == StateCategory::Charge)
-      this->charging_ = data != nullptr && data->charge_state.has_charging_state &&
-                        data->charge_state.charging_state.which_type == CarServer_ChargeState_ChargingState_Charging_tag;
+    this->update_activity_(category, data.get());
     group.last = start;
     if (this->changed_ == category)
       this->changed_.reset();
@@ -404,8 +473,8 @@ void CarWorker::set_connected_(bool connected) {
   if (connected) {
     this->start_fast_polling_();
   } else {
-    this->awake_ = this->charging_ = this->infotainment_ready_ = false;
-    this->last_body_status_.reset();
+    this->awake_ = this->charging_ = this->climate_active_ = this->in_drive_ = this->body_active_ = false;
+    this->infotainment_ready_ = false;
     this->events_->on_body_status(nullptr);
     this->forget_groups_();
   }
@@ -437,6 +506,302 @@ void CarWorker::on_broadcast_(const universal::RoutableMessage &message) {
     this->broadcast_poll_at_ =
         std::max(*this->broadcast_poll_at_, *this->last_broadcast_poll_ + this->broadcast_cooldown);
   this->broadcast_wake_.TrySend({});
+}
+
+uint32_t CarWorker::streamable_mask_() const {
+  uint32_t mask = 0;
+  for (const auto category : stream_proto::kStreamOrder) {
+    if (this->groups[size_t(category)].enabled)
+      mask |= stream_proto::category_bit(category);
+  }
+  return mask;
+}
+
+bool CarWorker::should_stream_() const {
+  return this->streaming && this->verified_ && this->awake_ && this->streamable_mask_() != 0 &&
+         (this->charging_ || this->climate_active_ || this->in_drive_ || this->body_active_ ||
+          this->is_fast_polling_() || this->is_recently_changed_());
+}
+
+/// Only once the car has pushed it, because it may have nothing to push or drop a push that is too large.
+bool CarWorker::is_group_streamed_(StateCategory category) const {
+  return this->stream_recv_ != nullptr && (this->stream_subscribed_mask_ & this->stream_acked_mask_ &
+                                           stream_proto::category_bit(category)) != 0;
+}
+
+/// Pushes count as reads, so a streamed group is only read if none came for its whole interval. Pings don't prove that
+/// nothing changed: the car keeps sending them while its pushes are too large to arrive.
+go::Time CarWorker::group_due_(StateCategory category) const {
+  return this->groups[size_t(category)].due(this->charging_,
+                                            this->is_fast_polling_() && !this->is_group_streamed_(category));
+}
+
+void CarWorker::update_activity_(StateCategory category, const VehicleData *data) {
+  if (category == StateCategory::Charge) {
+    this->charging_ = data != nullptr && data->has_charge_state && data->charge_state.has_charging_state &&
+                      data->charge_state.charging_state.which_type == CarServer_ChargeState_ChargingState_Charging_tag;
+  } else if (category == StateCategory::Climate) {
+    this->climate_active_ = data != nullptr && data->has_climate_state && is_climate_active(data->climate_state);
+  } else if (category == StateCategory::Drive) {
+    this->in_drive_ = data != nullptr && data->has_drive_state && is_in_drive(data->drive_state);
+  }
+}
+
+go::Time CarWorker::next_stream_wake_(go::Time poll_at) const {
+  auto wake_at = poll_at;
+  if (!this->should_stream_()) {
+    if (this->stream_recv_ != nullptr)
+      return go::Now();
+    return wake_at;
+  }
+  const uint32_t target = this->streamable_mask_();
+  if (this->stream_recv_ == nullptr)
+    return std::min(wake_at, this->stream_retry_at_);
+  if (this->is_fast_polling_())
+    wake_at = std::min(wake_at, this->fast_until_);
+  if (this->is_recently_changed_())
+    wake_at = std::min(wake_at, this->stream_change_until_);
+  if (this->stream_subscribed_mask_ != target) {
+    if (this->stream_stage_pending_ == 0 || (this->stream_acked_mask_ & this->stream_stage_pending_) != 0)
+      return go::Now();
+    wake_at = std::min(wake_at, this->stream_stage_deadline_);
+  } else {
+    wake_at = std::min(wake_at, this->stream_started_at_ + this->stream_renew_after);
+    wake_at = std::min(wake_at, this->stream_last_rx_ + this->stream_silence_timeout);
+  }
+  return wake_at;
+}
+
+void CarWorker::clear_stream_() {
+  this->stream_recv_.reset();
+  this->stream_subscribed_mask_ = 0;
+  this->stream_acked_mask_ = 0;
+  this->stream_stage_pending_ = 0;
+  this->last_stream_ack_.clear();
+  this->stream_ack_due_.reset();
+}
+
+/// Acknowledges what arrived since the last ack, or repeats that one.
+void CarWorker::send_stream_ack_(const Context &link, Vehicle &vehicle) {
+  if (this->stream_ack_due_.has_value())
+    this->last_stream_ack_ = stream_proto::encode_vehicle_data_ack(*this->stream_ack_due_);
+  this->stream_ack_due_.reset();
+  if (this->last_stream_ack_.empty())
+    return;
+  const bytes ack = this->last_stream_ack_;  // the timer may send another one meanwhile
+  // VehicleDataAck is fire-and-forget: the car sends no reply and uses it as flow-control / keepalive credit.
+  this->stream_next_keepalive_ = go::Now() + this->stream_keepalive_interval;  // also before, for the timer
+  const auto ctx = Context::WithTimeout(link, this->answer_timeout);
+  auto [recv, err] = vehicle.getReceiver(ctx, DomainInfotainment, ack, vehicle.authMethod);
+  this->stream_next_keepalive_ = go::Now() + this->stream_keepalive_interval;
+  if (err != nullptr)
+    LOG_WARNING("Stream VehicleDataAck failed: %s", err->String().c_str());
+}
+
+/// Sends a VehicleDataAck inside the car's ~5 s idle watchdog, unless one for something new was just sent.
+void CarWorker::keep_stream_alive_(const Context &link, Vehicle &vehicle) {
+  const auto next = go::Now() + this->stream_keepalive_interval;
+  this->stream_next_keepalive_ = next;
+  this->drain_stream_(link, vehicle);
+  if (this->stream_recv_ != nullptr && this->stream_next_keepalive_ == next)
+    this->send_stream_ack_(link, vehicle);
+}
+
+error CarWorker::send_subscribe_(const Context &link, const Context &poll, Vehicle &vehicle, uint32_t group_mask) {
+  const auto ctx = Context::WithTimeout(poll, this->poll_timeout);
+  if (error err = vehicle.StartSession(ctx, {DomainInfotainment}))
+    return err;
+  if (error err = this->wait_for_infotainment_(ctx, vehicle))
+    return err;
+  const int32_t duration_s = std::max<int32_t>(
+      1, int32_t(std::chrono::duration_cast<std::chrono::seconds>(this->stream_duration).count()));
+  const int32_t ping_s = std::max<int32_t>(
+      1, int32_t(std::chrono::duration_cast<std::chrono::seconds>(this->stream_ping_period).count()));
+  const bytes payload = stream_proto::encode_vehicle_data_subscription(duration_s, ping_s, group_mask);
+  const auto attempt = Context::WithTimeout(ctx, this->answer_timeout);
+  auto [recv, err] = vehicle.getReceiver(attempt, DomainInfotainment, payload, vehicle.authMethod);
+  if (err != nullptr)
+    return err;
+  if (Select(vehicle.dispatcher.get(), recv->Recv(), attempt.Done()) == 1)
+    return std::make_shared<protocol::CommandError>(attempt.Err(), true, true);
+  const auto reply = recv->Recv().TryRecv();
+  if (!reply.has_value())
+    return protocol::ErrNotConnected;
+  if (error reply_err = this->handle_stream_message_(link, vehicle, *reply))
+    return reply_err;
+  this->drain_stream_(link, vehicle);  // what the old subscription still pushed
+  this->stream_recv_ = std::move(recv);
+  this->stream_retry_at_ = {};  // the old one may have ended with an error meanwhile
+  const auto now = go::Now();
+  this->stream_started_at_ = now;
+  this->stream_last_rx_ = now;
+  this->stream_next_keepalive_ = now + this->stream_keepalive_interval;
+  return nullptr;
+}
+
+void CarWorker::subscribe_failed_(const Context &poll, const char *what, const error &err) {
+  if (poll.Err() != nullptr)
+    return;  // interrupted by a command, so try again right after it
+  LOG_INFO("Stream %s failed: %s", what, err->String().c_str());
+  this->clear_stream_();
+  this->stream_retry_at_ = go::Now() + this->stream_retry_delay;
+}
+
+void CarWorker::cancel_stream_(const Context &poll, Vehicle &vehicle) {
+  const bool was_active = this->stream_recv_ != nullptr;
+  this->clear_stream_();
+  if (!was_active || !this->awake_)
+    return;
+  const auto ctx = Context::WithTimeout(poll, this->answer_timeout);
+  const bytes payload = stream_proto::encode_cancel_vehicle_data_subscription();
+  auto [reply, err] = vehicle.Send(ctx, DomainInfotainment, payload, vehicle.authMethod);
+  if (err != nullptr)
+    LOG_INFO("Stream cancel failed: %s", err->String().c_str());
+}
+
+void CarWorker::maintain_stream_(const Context &link, const Context &poll, Vehicle &vehicle) {
+  if (!this->should_stream_()) {
+    if (this->stream_recv_ != nullptr)
+      this->cancel_stream_(poll, vehicle);
+    return;
+  }
+  const auto now = go::Now();
+  if (now < this->stream_retry_at_)
+    return;
+
+  const uint32_t target = this->streamable_mask_();
+  // Restart cleanly from stage 0 if the car stopped sending pushes and pings.
+  if (this->stream_recv_ != nullptr && this->stream_subscribed_mask_ == target &&
+      now - this->stream_last_rx_ >= this->stream_silence_timeout) {
+    LOG_INFO("Stream silent, resubscribing");
+    this->clear_stream_();
+  }
+
+  // Stage groups one at a time without cancelling in between so each initial snapshot fits under BLE MTU.
+  const bool stage_ready = this->stream_recv_ == nullptr ||
+                           (this->stream_subscribed_mask_ != target &&
+                            (this->stream_stage_pending_ == 0 ||
+                             (this->stream_acked_mask_ & this->stream_stage_pending_) != 0 ||
+                             now >= this->stream_stage_deadline_));
+  if (stage_ready) {
+    uint32_t next_bit = 0;
+    for (const auto category : stream_proto::kStreamOrder) {
+      const uint32_t bit = stream_proto::category_bit(category);
+      if ((target & bit) != 0 && (this->stream_subscribed_mask_ & bit) == 0) {
+        next_bit = bit;
+        break;
+      }
+    }
+    if (next_bit != 0) {
+      const uint32_t next_mask = this->stream_subscribed_mask_ | next_bit;
+      if (error err = this->send_subscribe_(link, poll, vehicle, next_mask)) {
+        this->subscribe_failed_(poll, "subscribe", err);
+        return;
+      }
+      this->stream_subscribed_mask_ = next_mask;
+      this->stream_stage_pending_ = (this->stream_acked_mask_ & next_bit) != 0 ? 0 : next_bit;
+      this->stream_stage_deadline_ = go::Now() + this->stream_stage_timeout;
+      this->drain_stream_(link, vehicle);
+      return;
+    }
+  }
+
+  // Renew in place before the car's 10-minute subscription cap expires.
+  if (this->stream_recv_ != nullptr && this->stream_subscribed_mask_ == target &&
+      now - this->stream_started_at_ >= this->stream_renew_after) {
+    if (error err = this->send_subscribe_(link, poll, vehicle, target)) {
+      this->subscribe_failed_(poll, "renew", err);
+      return;
+    }
+    this->stream_stage_pending_ = 0;
+    this->drain_stream_(link, vehicle);
+  }
+}
+
+error CarWorker::handle_stream_message_(const Context &link, Vehicle &vehicle,
+                                        const universal::RoutableMessage &message) {
+  if (error err = protocol::GetError(message))
+    return err;
+  const ByteView payload = universal::GetProtobufMessageAsBytes(message);
+  if (payload.empty())
+    return nullptr;
+  if ((message.flags & 0x08) != 0) {
+    LOG_WARNING("Ignoring compressed stream payload (%u B)", unsigned(payload.size()));
+    return nullptr;
+  }
+  if (const std::string sub_err = stream_proto::subscription_response_error(payload); !sub_err.empty()) {
+    return std::make_shared<protocol::NominalError>(
+        protocol::NewError("subscription error: " + sub_err, false, false));
+  }
+  auto response = std::make_shared<carserver::Response>();  // over 2 KB, so never on the stack
+  if (error err = proto::Unmarshal(payload, response.get()))
+    return err;
+  if (response->has_actionStatus &&
+      response->actionStatus.result == CarServer_OperationStatus_E_OPERATIONSTATUS_ERROR) {
+    std::string reason = "unspecified error";
+    const auto &status = response->actionStatus;
+    if (status.has_result_reason && status.result_reason.which_reason == CarServer_ResultReason_plain_text_tag &&
+        status.result_reason.reason.plain_text != nullptr)
+      reason = status.result_reason.reason.plain_text;
+    return std::make_shared<protocol::NominalError>(protocol::NewError("car rejected stream: " + reason, false, false));
+  }
+
+  const auto now = go::Now();
+  this->stream_last_rx_ = now;
+  if (response->which_response_msg == CarServer_Response_ping_tag) {
+    this->send_stream_ack_(link, vehicle);
+    return nullptr;
+  }
+  if (response->which_response_msg != CarServer_Response_vehicleData_tag)
+    return nullptr;
+
+  const auto &vd = response->response_msg.vehicleData;
+  auto shared_vd = std::shared_ptr<const VehicleData>(response, &response->response_msg.vehicleData);
+  const auto dispatch = [&](bool present, StateCategory category) {
+    if (!present)
+      return;
+    const uint32_t bit = stream_proto::category_bit(category);
+    this->stream_acked_mask_ |= bit;
+    if (this->stream_stage_pending_ == bit)
+      this->stream_stage_pending_ = 0;
+    if (!this->groups[size_t(category)].enabled)
+      return;
+    this->update_activity_(category, &vd);
+    this->groups[size_t(category)].last = now;
+    if (this->changed_ == category)
+      this->changed_.reset();
+    this->events_->on_vehicle_data(category, shared_vd);
+  };
+
+  dispatch(vd.has_charge_state, StateCategory::Charge);
+  dispatch(vd.has_climate_state, StateCategory::Climate);
+  dispatch(vd.has_drive_state, StateCategory::Drive);
+  dispatch(vd.has_location_state, StateCategory::Location);
+  dispatch(vd.has_closures_state, StateCategory::Closures);
+  dispatch(vd.has_charge_schedule_state, StateCategory::ChargeSchedule);
+  dispatch(vd.has_preconditioning_schedule_state, StateCategory::PreconditioningSchedule);
+
+  auto ack = this->stream_ack_due_.value_or(Stream_VehicleDataAck{});
+  if (stream_proto::add_to_ack(vd, ack))
+    this->stream_ack_due_ = ack;
+  return nullptr;
+}
+
+/// Handles what has arrived, and acknowledges all of it at once, because every ack takes about 0.2 s to send.
+void CarWorker::drain_stream_(const Context &link, Vehicle &vehicle) {
+  while (this->stream_recv_ != nullptr) {
+    const auto msg = this->stream_recv_->Recv().TryRecv();
+    if (!msg.has_value())
+      break;
+    if (error err = this->handle_stream_message_(link, vehicle, *msg)) {
+      LOG_INFO("Stream error: %s", err->String().c_str());
+      this->clear_stream_();
+      this->stream_retry_at_ = go::Now() + this->stream_retry_delay;
+      return;
+    }
+  }
+  if (this->stream_ack_due_.has_value())
+    this->send_stream_ack_(link, vehicle);
 }
 
 }  // namespace esphome::tesla_ble

@@ -36,6 +36,7 @@ CONF_FAST_POLL_TIME = "fast_poll_time"
 CONF_POLLING = "polling"
 CONF_FAST = "fast"
 CONF_UNKNOWN_WHILE_ASLEEP = "unknown_while_asleep"
+CONF_STREAMING = "streaming"
 CONF_MAX_CHARGING_CURRENT = "max_charging_current"
 CONF_ENTITIES = "entities"
 
@@ -244,6 +245,7 @@ CONFIG_SCHEMA = cv.All(
                 }
             ),
             cv.Optional(CONF_UNKNOWN_WHILE_ASLEEP, default=False): cv.boolean,
+            cv.Optional(CONF_STREAMING, default=True): cv.boolean,
             # Where the slider ends, in A. The most that any Tesla has charged with is 80
             cv.Optional(CONF_MAX_CHARGING_CURRENT, default=48): cv.int_range(5, 80),
             # Fires once the car has answered over a secure session, not on the bare BLE link
@@ -309,6 +311,7 @@ async def to_code(config: ConfigType) -> None:
     cg.add(var.set_role(config[CONF_ROLE]))
     cg.add(var.set_fast_poll_time(config[CONF_FAST_POLL_TIME]))
     cg.add(var.set_unknown_while_asleep(config[CONF_UNKNOWN_WHILE_ASLEEP]))
+    cg.add(var.set_streaming(config[CONF_STREAMING]))
     for name, group in config[CONF_POLLING].items():
         settings = (group[CONF_UPDATE_INTERVAL], group[CONF_CHARGING_UPDATE_INTERVAL], group[CONF_FAST])
         if name == BODY:
