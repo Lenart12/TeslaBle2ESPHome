@@ -23,7 +23,7 @@ sensor:
   charger_voltage: {name: Charging voltage, state: charge_state.charger_voltage, kind: VOLTAGE, accuracy_decimals: 0}
   minutes_to_charge_limit: {name: Time to charge limit, state: charge_state.minutes_to_charge_limit, kind: DURATION_MIN, icon: "mdi:timer-outline"}
   charge_rate: {name: Charging speed, state: charge_state.charge_rate_mph, convert: *km, unit_of_measurement: km/h, device_class: speed, state_class: measurement, accuracy_decimals: 0, icon: "mdi:speedometer"}
-  charge_added_rated: {name: Range added, state: charge_state.charge_miles_added_rated, convert: *km, unit_of_measurement: km, device_class: distance, state_class: total_increasing, accuracy_decimals: 1, icon: "mdi:map-marker-plus"}
+  charge_added_rated: {name: Range added, state: charge_state.charge_miles_added_rated, convert: *km, unit_of_measurement: km, device_class: distance, state_class: measurement, accuracy_decimals: 1, icon: "mdi:map-marker-plus"}
   charger_phases: {name: Charging phases, state: charge_state.charger_phases, state_class: measurement, accuracy_decimals: 0, icon: "mdi:sine-wave"}
   charge_current_request_max: {name: Maximum charging current, state: charge_state.charge_current_request_max, kind: CURRENT, accuracy_decimals: 0, icon: "mdi:current-ac"}
   charger_pilot_current: {name: Charger current limit, state: charge_state.charger_pilot_current, kind: CURRENT, accuracy_decimals: 0, icon: "mdi:ev-station"}
