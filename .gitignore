@@ -3,3 +3,4 @@ secrets.yaml
 build/
 dev/data/
 .vscode/
+__pycache__/
