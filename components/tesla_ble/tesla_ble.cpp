@@ -31,7 +31,8 @@ static void log_library_message(::tesla::log::Level level, const char *message) 
 
 TeslaBLE::TeslaBLE(const std::string &vin, TeslaBLEClient *client)
     : client_(client), worker_(vin, client, this), key_hash_(fnv1_hash("tesla_ble_key_" + vin)),
-      car_key_hash_(fnv1_hash("tesla_ble_car_" + vin)) {
+      car_key_hash_(fnv1_hash("tesla_ble_car_" + vin)),
+      legacy_counter_hash_(fnv1_hash("tesla_ble_ctr_" + vin)) {
   client->set_parent(this);
   client->set_worker(&this->worker_);
 }
@@ -51,6 +52,9 @@ void TeslaBLE::setup() {
   this->car_key_preference_ = global_preferences->make_preference<StoredCarKey>(this->car_key_hash_, true);
   if (StoredCarKey key; this->car_key_preference_.load(&key))
     this->worker_.car_key.assign(key.begin(), key.end());
+  this->legacy_counter_preference_ = global_preferences->make_preference<uint32_t>(this->legacy_counter_hash_, true);
+  if (uint32_t counter = 0; this->legacy_counter_preference_.load(&counter))
+    this->worker_.legacy_counter = counter;
 
 #ifdef USE_BINARY_SENSOR
   if (this->connection_status_binary_sensor_ != nullptr)
@@ -97,6 +101,11 @@ void TeslaBLE::pair() {
   ESP_LOGI(TAG, "Tap a key card on the center console and confirm on the car's screen");
   if (!this->worker_.pair())
     this->error_("Pair: too many commands are waiting");
+}
+
+void TeslaBLE::set_passive_entry(bool enabled) {
+  ESP_LOGI(TAG, "Passive entry: %s", ONOFF(enabled));
+  this->worker_.set_passive_entry(enabled);
 }
 
 void TeslaBLE::error_(const std::string &message) {
@@ -196,6 +205,13 @@ void TeslaBLE::on_car_key(const bytes &key) {
   this->defer([this, stored]() {
     if (!this->car_key_preference_.save(&stored) || !global_preferences->sync())
       this->error_("Could not save the car's key, so another car could pose as yours after a restart");
+  });
+}
+
+void TeslaBLE::on_legacy_counter(uint32_t counter) {
+  this->defer([this, counter]() {
+    if (!this->legacy_counter_preference_.save(&counter) || !global_preferences->sync())
+      ESP_LOGW(TAG, "Could not save passive entry counter");
   });
 }
 

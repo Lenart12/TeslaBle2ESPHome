@@ -107,6 +107,20 @@ class TeslaSwitch : public switch_::Switch, public Parented<TeslaBLE> {
   void write_state(bool state) override { this->parent_->send(state ? this->on_ : this->off_); }
   Command on_, off_;
 };
+
+/// Calls a method of the hub and publishes the new state immediately.
+class TeslaHubSwitch : public switch_::Switch, public Component, public Parented<TeslaBLE> {
+ public:
+  TeslaHubSwitch(TeslaBLE *parent, void (TeslaBLE::*method)(bool)) : Parented(parent), method_(method) {}
+  void setup() override { this->restore(); }
+
+ protected:
+  void write_state(bool state) override {
+    (this->parent_->*this->method_)(state);
+    this->publish_state(state);
+  }
+  void (TeslaBLE::*method_)(bool);
+};
 #endif
 
 #ifdef USE_NUMBER

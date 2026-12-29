@@ -2,8 +2,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <limits>
 
 #include "go/log.h"
+#include "passive_auth_proto.h"
 #include "stream_proto.h"
 
 namespace esphome::tesla_ble {
@@ -21,6 +23,8 @@ static const error ERR_ASLEEP = errors::New("the car did not wake up");
 static const error ERR_WRONG_CAR = errors::New("this is not the car that was paired. Pair again if its computer was replaced");
 static const error ERR_KEY_EXPORT = errors::New("could not read the new key");
 static constexpr int MAX_FAILURES = 3;
+static constexpr uint32_t LEGACY_COUNTER_STRIDE = 64;
+static constexpr auto PASSIVE_TOKEN_MAX_AGE = go::seconds(5);
 
 static std::string describe(const char *what, const error &err) {
   return std::string(what) + ": " + (errors::Is(err, go::DeadlineExceeded) ? ERR_TOO_LATE : err)->String();
@@ -100,10 +104,24 @@ bool CarWorker::pair() {
   return this->send({"Pair", Target::LINK, [this](Vehicle &vehicle, const Context &ctx) {
                        error err = vehicle.SendAddKeyRequestWithRole(ctx, this->key_->PublicBytes(), this->role,
                                                                      VCSEC_KeyFormFactor_KEY_FORM_FACTOR_CLOUD_KEY);
-                       if (err == nullptr)
+                       if (err == nullptr) {
                          this->car_key.clear();
+                         this->invalidate_verification_(vehicle);
+                       }
                        return err;
                      }});
+}
+
+void CarWorker::set_passive_entry(bool enabled) {
+  const bool was = this->passive_entry_.exchange(enabled);
+  if (enabled && !was) {
+    this->passive_prompt_pending_.store(true);
+    this->passive_revoke_pending_.store(false);
+  } else if (!enabled && was) {
+    this->passive_prompt_pending_.store(false);
+    this->passive_revoke_pending_.store(true);
+  }
+  this->broadcast_wake_.TrySend({});
 }
 
 void CarWorker::stop() { this->stop_.Cancel(); }
@@ -119,6 +137,8 @@ void CarWorker::cancel_poll_() {
 }
 
 void CarWorker::run() {
+  this->legacy_counter_ = this->legacy_counter;
+  this->legacy_counter_persisted_ = this->legacy_counter;
   while (const auto link = this->wait_for_link_())
     this->serve_(*link);
 }
@@ -187,6 +207,7 @@ void CarWorker::serve_(const Context &link) {
   if (err == nullptr) {
     vehicle->dispatcher->SetBroadcastHandler(
         [this](const universal::RoutableMessage &message) { this->on_broadcast_(message); });
+    vehicle->dispatcher->SetUnwrappedHandler([this](ByteView raw) { return this->handle_passive_vcsec_(raw); });
     err = vehicle->Connect(link);
   }
   if (err != nullptr) {
@@ -196,8 +217,8 @@ void CarWorker::serve_(const Context &link) {
     return;
   }
 
-  StreamTimer stream_timer(this, link, *vehicle);
-  vehicle->dispatcher->SetTimer(&stream_timer);
+  WorkerTimer worker_timer(this, link, *vehicle);
+  vehicle->dispatcher->SetTimer(&worker_timer);
 
   int failures = 0;
   go::Time retry_at{};
@@ -206,21 +227,35 @@ void CarWorker::serve_(const Context &link) {
   this->broadcast_wake_.Clear();
   this->stream_retry_at_ = {};
   this->verified_ = false;
+  this->legacy_session_.reset();
+  this->legacy_counter_synced_ = false;
+  this->passive_used_on_link_ = false;
+  this->passive_revoke_pending_.store(false);
+  this->last_auth_token_.clear();
+  this->last_answered_token_.clear();
+  this->last_auth_level_ = PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_NONE;
+  this->legacy_passive_retry_at_ = {};
+  this->last_passive_action_ = PassiveAction::NONE;
+  this->passive_iv_retry_count_ = 0;
+  this->auth_request_pending_ = false;
   while (true) {
+    // The library keeps a session even if the car doesn't know the key, and the next poll would mistake it for a good one
+    if (errors::Is(err, protocol::ErrKeyNotPaired) || errors::Is(err, ERR_WRONG_CAR))
+      this->invalidate_verification_(*vehicle);
+
     // Created before looking at the queue, so that a command always cancels the poll or is seen first
     const auto poll = Context::WithCancel(link);
     this->set_poll_context_(poll);
     this->drain_stream_(link, *vehicle);
     if (!this->pending_.has_value())
       this->pending_ = this->operations_.TryRecv();
+    if (!this->pending_.has_value() && go::Now() >= this->next_passive_wake_())
+      this->maintain_passive_entry_(link, *vehicle);
     if (!this->pending_.has_value())
       this->maintain_stream_(link, poll, *vehicle);
     if (link.Err() != nullptr)
       return;
 
-    // The library keeps a session even if the car doesn't know the key, and the next poll would mistake it for a good one
-    if (errors::Is(err, protocol::ErrKeyNotPaired))
-      vehicle->dispatcher->ClearSessions();
     const auto poll_at = std::max(retry_at, this->next_poll_());
     const auto wake_at = this->next_stream_wake_(poll_at);
     const auto stream = this->stream_recv_;  // the timer may end the stream during the wait
@@ -241,6 +276,8 @@ void CarWorker::serve_(const Context &link) {
       bool sent = false;
       err = this->execute_(link, *vehicle, *this->pending_, &sent);
       if (err != nullptr) {
+        if (errors::Is(err, protocol::ErrKeyNotPaired) || errors::Is(err, ERR_WRONG_CAR))
+          this->invalidate_verification_(*vehicle);
         const bool lost = link.Err() != nullptr;
         if (lost && !(sent && protocol::MayHaveSucceeded(err)))
           return;  // the car can't have run it yet, so the next link can
@@ -269,6 +306,7 @@ void CarWorker::serve_(const Context &link) {
     }
     this->events_->on_poll_error(describe("Poll", err));
     if (errors::Is(err, protocol::ErrKeyNotPaired) || errors::Is(err, ERR_WRONG_CAR)) {
+      this->invalidate_verification_(*vehicle);
       this->set_connected_(false);  // but keep the link, because Pair needs it
       retry_at = go::Now() + std::min(this->unpaired_interval, this->body.wait(false, this->is_fast_polling_()));
     } else if (++failures < MAX_FAILURES) {
@@ -490,8 +528,11 @@ void CarWorker::forget_groups_() {
 
 /// Unauthenticated VCSEC status broadcasts only trigger an immediate authenticated BodyControllerState poll.
 void CarWorker::on_broadcast_(const universal::RoutableMessage &message) {
+  const ByteView payload = universal::GetProtobufMessageAsBytes(message);
+  if (this->handle_passive_vcsec_(payload))
+    return;
   auto from_vcsec = std::make_unique<vcsec::FromVCSECMessage>();
-  if (proto::Unmarshal(universal::GetProtobufMessageAsBytes(message), from_vcsec.get()) != nullptr)
+  if (proto::Unmarshal(payload, from_vcsec.get()) != nullptr)
     return;
   if (from_vcsec->which_sub_message != VCSEC_FromVCSECMessage_vehicleStatus_tag)
     return;
@@ -506,6 +547,253 @@ void CarWorker::on_broadcast_(const universal::RoutableMessage &message) {
     this->broadcast_poll_at_ =
         std::max(*this->broadcast_poll_at_, *this->last_broadcast_poll_ + this->broadcast_cooldown);
   this->broadcast_wake_.TrySend({});
+}
+
+void CarWorker::invalidate_verification_(Vehicle &vehicle) {
+  this->verified_ = false;
+  this->legacy_session_.reset();
+  this->legacy_counter_synced_ = false;
+  vehicle.dispatcher->ClearSessions();
+}
+
+bool CarWorker::handle_passive_vcsec_(ByteView raw) {
+  if (raw.empty())
+    return false;
+  auto msg = std::make_unique<proto::Message<PassiveAuth_FromVCSECMessage>>();
+  if (proto::Unmarshal(raw, msg.get()) != nullptr)
+    return false;
+  switch (msg->which_sub_message) {
+    case PassiveAuth_FromVCSECMessage_authenticationRequest_tag: {
+      const auto &req = msg->sub_message.authenticationRequest;
+      const ByteView tok = req.has_sessionInfo ? proto::GetBytes(req.sessionInfo.token) : ByteView{};
+      if (tok.size() != passive_auth::kTokenLength)
+        return false;
+      if (req.requestedLevel != PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_UNLOCK &&
+          req.requestedLevel != PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE)
+        return true;
+      if (!Equal(tok, this->last_auth_token_)) {
+        this->last_auth_token_.assign(tok.begin(), tok.end());
+        this->passive_iv_retry_count_ = 0;
+      }
+      this->last_auth_level_ = req.requestedLevel;
+      this->last_auth_rx_at_ = go::Now();
+      if (!Equal(this->last_auth_token_, this->last_answered_token_)) {
+        this->auth_request_pending_ = true;
+        if (this->passive_entry_.load() || this->passive_used_on_link_)
+          this->broadcast_wake_.TrySend({});
+      }
+      return true;
+    }
+    case PassiveAuth_FromVCSECMessage_commandStatus_tag: {
+      const auto &cs = msg->sub_message.commandStatus;
+      if (!cs.has_signedMessageStatus)
+        return false;
+      if (!this->verified_ || !this->passive_used_on_link_)
+        return true;
+      const auto &sms = cs.signedMessageStatus;
+      if (cs.operationStatus == VCSEC_OperationStatus_E_OPERATIONSTATUS_OK) {
+        this->passive_iv_retry_count_ = 0;
+      } else {
+        LOG_WARNING("Passive entry rejected (counter=%u, info=%u)", unsigned(sms.counter),
+                    unsigned(sms.signedMessageInformation));
+        if (sms.signedMessageInformation == passive_auth::kFaultIvSmallerThanExpected) {
+          this->legacy_counter_synced_ = false;
+          this->legacy_passive_retry_at_ = {};
+          if (this->passive_iv_retry_count_ == 0) {
+            this->passive_iv_retry_count_ = 1;
+            if (this->last_passive_action_ == PassiveAction::TOKEN &&
+                this->last_auth_token_.size() == passive_auth::kTokenLength &&
+                go::Now() - this->last_auth_rx_at_ < PASSIVE_TOKEN_MAX_AGE) {
+              this->last_answered_token_.clear();
+              this->auth_request_pending_ = true;
+            } else if (this->last_passive_action_ == PassiveAction::PROMPT && this->passive_entry_.load()) {
+              this->passive_prompt_pending_.store(true);
+            } else if (this->last_passive_action_ == PassiveAction::REVOKE && !this->passive_entry_.load()) {
+              this->passive_revoke_pending_.store(true);
+            }
+          }
+          this->broadcast_wake_.TrySend({});
+        }
+      }
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+bool CarWorker::has_fresh_token_() const {
+  return this->auth_request_pending_ && this->last_auth_token_.size() == passive_auth::kTokenLength &&
+         !Equal(this->last_auth_token_, this->last_answered_token_) &&
+         go::Now() - this->last_auth_rx_at_ < PASSIVE_TOKEN_MAX_AGE;
+}
+
+go::Time CarWorker::next_passive_wake_() const {
+  if (!this->verified_ || this->legacy_counter_ == std::numeric_limits<uint32_t>::max())
+    return go::Time::max();
+  const bool enabled = this->passive_entry_.load();
+  const bool need_work = enabled
+                             ? (!this->legacy_counter_synced_ || this->has_fresh_token_() ||
+                                this->passive_prompt_pending_.load())
+                             : (this->passive_used_on_link_ &&
+                                (this->has_fresh_token_() || this->passive_revoke_pending_.load()));
+  if (!need_work)
+    return go::Time::max();
+  return this->legacy_passive_retry_at_;
+}
+
+error CarWorker::ensure_legacy_session_(Vehicle &vehicle) {
+  if (this->legacy_session_ != nullptr && !this->legacy_key_id_.empty())
+    return nullptr;
+  const ByteView car_pub = vehicle.dispatcher->RemotePublicKey(DomainVCSEC);
+  if (car_pub.size() != 65)
+    return errors::New("no VCSEC public key available");
+  auto [session, err] = this->key_->Exchange(car_pub);
+  if (err != nullptr)
+    return err;
+  auto [kid, kid_err] = passive_auth::compute_key_id(this->key_->PublicBytes());
+  if (kid_err != nullptr)
+    return kid_err;
+  this->legacy_session_ = std::static_pointer_cast<authentication::NativeSession>(session);
+  this->legacy_key_id_ = std::move(kid);
+  return nullptr;
+}
+
+bool CarWorker::sync_legacy_counter_(const Context &link, Vehicle &vehicle) {
+  const auto ctx = Context::WithTimeout(link, this->answer_timeout);
+  const bytes req = passive_auth::encode_get_session_data_request(this->legacy_key_id_);
+  auto [raw, err] = vehicle.Send(ctx, DomainVCSEC, req, connector::AuthMethod::None);
+  if (err != nullptr) {
+    LOG_INFO("Passive entry session sync failed: %s", err->String().c_str());
+    this->legacy_passive_retry_at_ = go::Now() + this->retry_delay;
+    return false;
+  }
+  auto msg = std::make_unique<proto::Message<PassiveAuth_FromVCSECMessage>>();
+  if (proto::Unmarshal(raw, msg.get()) != nullptr ||
+      msg->which_sub_message != PassiveAuth_FromVCSECMessage_sessionInfo_tag) {
+    LOG_WARNING("Passive entry session sync returned unexpected reply");
+    this->legacy_passive_retry_at_ = go::Now() + this->retry_delay;
+    return false;
+  }
+  this->legacy_counter_ = std::max(this->legacy_counter_, msg->sub_message.sessionInfo.counter);
+  if (this->legacy_counter_ == std::numeric_limits<uint32_t>::max())
+    LOG_ERROR("Passive entry counter exhausted; pair a new key");
+  this->legacy_counter_synced_ = true;
+  this->legacy_passive_retry_at_ = {};
+  return true;
+}
+
+error CarWorker::send_passive_response_(const Context &ctx, PassiveAuth_AuthenticationLevel level,
+                                        PassiveAuth_AuthenticationRejection rejection,
+                                        PassiveAuth_SignatureType sig_type, ByteView token_aad) {
+  if (this->legacy_counter_ == std::numeric_limits<uint32_t>::max()) {
+    LOG_ERROR("Passive entry counter exhausted; pair a new key");
+    return errors::New("legacy counter exhausted");
+  }
+  const uint32_t counter = ++this->legacy_counter_;
+  if (counter > this->legacy_counter_persisted_) {
+    const uint32_t max_u32 = std::numeric_limits<uint32_t>::max();
+    this->legacy_counter_persisted_ =
+        max_u32 - counter < LEGACY_COUNTER_STRIDE ? max_u32 : counter + LEGACY_COUNTER_STRIDE;
+    this->events_->on_legacy_counter(this->legacy_counter_persisted_);
+  }
+  auto [env, err] = passive_auth::encode_signed_auth_response(this->legacy_session_->gcm, this->legacy_key_id_, counter,
+                                                              level, rejection, sig_type, token_aad);
+  if (err != nullptr) {
+    LOG_WARNING("Passive entry encode failed: %s", err->String().c_str());
+    return err;
+  }
+  this->passive_used_on_link_ = true;
+  if (error tx_err = this->conn_.Send(ctx, env)) {
+    LOG_WARNING("Passive entry send failed: %s", tx_err->String().c_str());
+    return tx_err;
+  }
+  return nullptr;
+}
+
+void CarWorker::maintain_passive_entry_(const Context &link, Vehicle &vehicle) {
+  if (!this->verified_ || this->legacy_counter_ == std::numeric_limits<uint32_t>::max())
+    return;
+  if (!this->passive_entry_.load() && !this->passive_used_on_link_) {
+    this->passive_revoke_pending_.store(false);
+    return;
+  }
+  const bool need_sync = !this->legacy_counter_synced_;
+  if (error err = this->ensure_legacy_session_(vehicle)) {
+    LOG_WARNING("Passive entry session error: %s", err->String().c_str());
+    this->legacy_passive_retry_at_ = go::Now() + this->retry_delay;
+    return;
+  }
+  if (need_sync && !this->sync_legacy_counter_(link, vehicle))
+    return;
+  if (!this->verified_ || link.Err() != nullptr)
+    return;
+
+  // Re-read the switch after any network sync so toggling off mid-sync never sends DRIVE.
+  const bool enabled = this->passive_entry_.load();
+  const bool fresh = this->has_fresh_token_();
+  const auto send_ctx = Context::WithTimeout(link, this->answer_timeout);
+  if (!enabled) {
+    if (!this->passive_used_on_link_) {
+      this->passive_revoke_pending_.store(false);
+      return;
+    }
+    if (fresh) {
+      const bytes token = this->last_auth_token_;
+      this->last_passive_action_ = PassiveAction::TOKEN;
+      if (this->send_passive_response_(send_ctx, PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_NONE,
+                                       PassiveAuth_AuthenticationRejection_AUTHENTICATIONREJECTION_PASSIVE_DISABLED,
+                                       PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM_TOKEN, token) == nullptr) {
+        this->last_answered_token_ = token;
+        if (Equal(this->last_auth_token_, token))
+          this->auth_request_pending_ = false;
+        this->passive_revoke_pending_.store(false);
+        this->legacy_passive_retry_at_ = {};
+      } else {
+        this->legacy_passive_retry_at_ = go::Now() + this->retry_delay;
+      }
+    } else if (this->passive_revoke_pending_.load()) {
+      // Prompt VCSEC for a fresh challenge token so we can answer it with PASSIVE_DISABLED right away.
+      this->last_passive_action_ = PassiveAction::REVOKE;
+      if (this->send_passive_response_(send_ctx, PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_NONE,
+                                       PassiveAuth_AuthenticationRejection_AUTHENTICATIONREJECTION_NONE,
+                                       PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM, {}) == nullptr) {
+        this->passive_revoke_pending_.store(false);
+        this->legacy_passive_retry_at_ = {};
+      } else {
+        this->legacy_passive_retry_at_ = go::Now() + this->retry_delay;
+      }
+    }
+    return;
+  }
+
+  if (fresh) {
+    const bytes token = this->last_auth_token_;
+    const auto level = this->last_auth_level_;
+    this->last_passive_action_ = PassiveAction::TOKEN;
+    if (this->send_passive_response_(send_ctx, level,
+                                     PassiveAuth_AuthenticationRejection_AUTHENTICATIONREJECTION_NONE,
+                                     PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM_TOKEN, token) == nullptr) {
+      this->last_answered_token_ = token;
+      if (Equal(this->last_auth_token_, token))
+        this->auth_request_pending_ = false;
+      this->passive_prompt_pending_.store(false);
+      this->legacy_passive_retry_at_ = {};
+    } else {
+      this->legacy_passive_retry_at_ = go::Now() + this->retry_delay;
+    }
+  } else if (this->passive_prompt_pending_.load()) {
+    // Prompt VCSEC for a fresh challenge token when toggled on while already connected.
+    this->last_passive_action_ = PassiveAction::PROMPT;
+    if (this->send_passive_response_(send_ctx, PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_NONE,
+                                     PassiveAuth_AuthenticationRejection_AUTHENTICATIONREJECTION_NONE,
+                                     PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM, {}) == nullptr) {
+      this->passive_prompt_pending_.store(false);
+      this->legacy_passive_retry_at_ = {};
+    } else {
+      this->legacy_passive_retry_at_ = go::Now() + this->retry_delay;
+    }
+  }
 }
 
 uint32_t CarWorker::streamable_mask_() const {

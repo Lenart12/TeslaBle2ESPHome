@@ -88,6 +88,8 @@ class TeslaBLE : public Component, public CarEvents {
   void send(Operation &&operation);
   /// Asks the car to add this device's key. Confirm with a key card on the center console.
   void pair();
+  /// Enables or disables answering the car's passive-entry authentication requests.
+  void set_passive_entry(bool enabled);
 
   void on_rssi(int8_t rssi);
 
@@ -100,6 +102,7 @@ class TeslaBLE : public Component, public CarEvents {
   void on_command_error(const std::string &message) override;
   void on_new_key(const bytes &key) override;
   void on_car_key(const bytes &key) override;
+  void on_legacy_counter(uint32_t counter) override;
 
  protected:
   using StoredKey = std::array<uint8_t, 32>;
@@ -114,8 +117,8 @@ class TeslaBLE : public Component, public CarEvents {
 
   TeslaBLEClient *client_;
   CarWorker worker_;
-  ESPPreferenceObject key_preference_, car_key_preference_;
-  uint32_t key_hash_, car_key_hash_;
+  ESPPreferenceObject key_preference_, car_key_preference_, legacy_counter_preference_;
+  uint32_t key_hash_, car_key_hash_, legacy_counter_hash_;
   std::vector<BodyListener> body_listeners_;
   std::vector<std::pair<StateCategory, DataListener>> data_listeners_;
   LazyCallbackManager<void()> on_connect_;

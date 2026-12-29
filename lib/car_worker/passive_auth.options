@@ -1,0 +1,2 @@
+# Strings, bytes and lists are allocated when used
+* fallback_type:FT_POINTER

@@ -99,6 +99,7 @@ minutes to appear. Until then, they showed the previous one.
 | `defrost_mode` | `climate` | Defrost the car |
 | `sentry_mode_state` | `closures` | Sentry Mode |
 | `steering_wheel_heater` | `climate` | Steering wheel heater |
+| `passive_entry` | | Answer the car's passive-entry requests like a phone key (requires `driver` or `owner` role; defaults to off on boot). Leaving it on is like leaving a key beside the car. |
 
 ## Number
 

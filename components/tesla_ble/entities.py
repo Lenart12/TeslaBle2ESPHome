@@ -54,12 +54,18 @@ def _schema(platform: str, row: dict[str, Any]) -> cv.Schema:
     options = {option: value for option, value in row.items() if option not in OWN_KEYS}
     if "kind" in options:
         options["kind"] = getattr(module, options["kind"])
-    if platform == "switch":  # the state comes from the car, so there is nothing to restore
-        options |= {"block_inverted": True, "default_restore_mode": "DISABLED"}
+    if platform == "switch":
+        if "hub" in row:
+            options |= {"block_inverted": True, "default_restore_mode": "ALWAYS_OFF"}
+        else:  # the state comes from the car, so there is nothing to restore
+            options |= {"block_inverted": True, "default_restore_mode": "DISABLED"}
     classes = []
     if platform not in READ_ONLY:
         base = platform.capitalize()
-        classes = [tesla_ble_ns.class_(f"Tesla{'Hub' if 'hub' in row else ''}{base}", getattr(module, base))]
+        bases = [getattr(module, base)]
+        if platform == "switch" and "hub" in row:
+            bases.append(cg.Component)
+        classes = [tesla_ble_ns.class_(f"Tesla{'Hub' if 'hub' in row else ''}{base}", *bases)]
     schema = getattr(module, f"{platform}_schema")(*classes, **options)
     if "disabled" in row:
         schema = schema.extend({cv.Optional(CONF_DISABLED_BY_DEFAULT, default=True): cv.boolean})
@@ -147,12 +153,14 @@ async def _create(platform: str, hub: MockObj, key: str, row: dict[str, Any], co
     elif platform == "select":
         args += [name, RawExpression(_run(row["commands"][0], ", size_t x")), state_category(poll_group(platform, row))]
         options = {"options": row["options"], "fixed_options": True}
-    elif platform == "button" and "hub" in row:
+    elif platform in ("button", "switch") and "hub" in row:
         args.append(RawExpression(f"&{TeslaBLE}::{row['hub']}"))
     elif platform in COMMAND_NAMES:
         for action, call in zip(COMMAND_NAMES[platform], row["commands"], strict=True):
             args.append(_command(action.format(name), call, row.get("body", False), poll_group(platform, row)))
     var = await getattr(MODULES[platform], f"new_{platform}")(config, *args, **options)
+    if platform == "switch" and "hub" in row:
+        await cg.register_component(var, config)
 
     if "state" in row:
         _listen_state(hub, var, row)

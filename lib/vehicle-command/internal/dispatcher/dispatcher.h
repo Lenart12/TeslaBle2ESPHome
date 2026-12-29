@@ -3,7 +3,8 @@
 // Tesla runs a listener goroutine. Here the thread that waits for a response handles incoming messages meanwhile (see
 // go::Pump), which saves a task's stack per car. All methods have to be called from that one thread.
 // Deviations from upstream: SetBroadcastHandler() forwards plaintext VCSEC -> DOMAIN_BROADCAST messages instead of
-// dropping them. SetTimer() does work on time while a caller waits for a response.
+// dropping them. SetUnwrappedHandler() forwards unwrapped FromVCSECMessage frames instead of dropping them.
+// SetTimer() does work on time while a caller waits for a response.
 
 #include <functional>
 #include <map>
@@ -16,6 +17,9 @@ namespace tesla::dispatcher {
 using ReceiverResult = std::pair<std::unique_ptr<protocol::Receiver>, error>;
 // Deviation from upstream: callback for plaintext VCSEC broadcasts.
 using BroadcastHandler = std::function<void(const universal::RoutableMessage &)>;
+// Deviation from upstream: callback for unwrapped FromVCSECMessage frames (no RoutableMessage envelope).
+// Returns true if the frame was recognized and handled.
+using UnwrappedHandler = std::function<bool(ByteView)>;
 
 /// Handles the RoutableMessage protocol layer for a Vehicle. (Go declares this interface in pkg/vehicle/vehicle.go.)
 class sender : public go::Pump {
@@ -40,6 +44,8 @@ class sender : public go::Pump {
   virtual void SetMaxLatency(go::Duration latency) = 0;
   /// Called for plaintext VCSEC broadcasts addressed to DOMAIN_BROADCAST. (Deviation from upstream.)
   virtual void SetBroadcastHandler(BroadcastHandler) {}
+  /// Called for unwrapped FromVCSECMessage frames without a RoutableMessage envelope. (Deviation from upstream.)
+  virtual void SetUnwrappedHandler(UnwrappedHandler) {}
   /// Fires the timer from whichever call is waiting. It has to outlive those calls. (Deviation from upstream.)
   virtual void SetTimer(go::Timer *) {}
 };
@@ -68,6 +74,7 @@ class Dispatcher : public sender {
   ByteView RemotePublicKey(universal::Domain domain) const override;
   // Deviations from upstream.
   void SetBroadcastHandler(BroadcastHandler handler) override { this->onBroadcast = std::move(handler); }
+  void SetUnwrappedHandler(UnwrappedHandler handler) override { this->onUnwrapped = std::move(handler); }
   void SetTimer(go::Timer *value) override { this->timer = value; }
 
   // go::Pump
@@ -85,6 +92,7 @@ class Dispatcher : public sender {
   std::map<universal::Domain, std::unique_ptr<session>> sessions;
   std::map<receiverKey, receiver *> handlers;
   BroadcastHandler onBroadcast;  // Deviation from upstream.
+  UnwrappedHandler onUnwrapped;  // Deviation from upstream.
   go::Timer *timer{nullptr};     // Deviation from upstream.
 
  protected:

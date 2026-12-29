@@ -1,0 +1,96 @@
+syntax = "proto3";
+
+package PassiveAuth;
+
+// Undocumented VCSEC passive-entry messages, kept outside lib/vehicle-command so upstream .proto files stay untouched.
+// Wire-compatible with VCSEC.FromVCSECMessage / VCSEC.ToVCSECMessage; uses package PassiveAuth to avoid C symbol collisions.
+// Regenerate with nanopb 0.4.9.3: nanopb_generator.py -q -I . --cpp-descriptors passive_auth.proto
+
+enum SignatureType {
+  SIGNATURE_TYPE_AES_GCM = 0;
+  SIGNATURE_TYPE_AES_GCM_TOKEN = 3;
+}
+
+enum AuthenticationLevel {
+  AUTHENTICATION_LEVEL_NONE = 0;
+  AUTHENTICATION_LEVEL_UNLOCK = 1;
+  AUTHENTICATION_LEVEL_DRIVE = 2;
+}
+
+enum AuthenticationRejection {
+  AUTHENTICATIONREJECTION_NONE = 0;
+  AUTHENTICATIONREJECTION_PASSIVE_DISABLED = 2;
+}
+
+enum InformationRequestType {
+  INFORMATION_REQUEST_TYPE_GET_STATUS = 0;
+  INFORMATION_REQUEST_TYPE_GET_SESSION_DATA = 4;
+}
+
+message KeyIdentifier {
+  bytes publicKeySHA1 = 1;
+}
+
+message InformationRequest {
+  InformationRequestType informationRequestType = 1;
+  oneof key {
+    KeyIdentifier keyId = 2;
+  }
+}
+
+message AuthenticationRequestToken {
+  bytes token = 1;
+}
+
+message AuthenticationRequest {
+  AuthenticationRequestToken sessionInfo = 2;
+  AuthenticationLevel requestedLevel = 3;
+}
+
+message AuthenticationResponse {
+  AuthenticationLevel authenticationLevel = 1;
+  AuthenticationRejection authenticationRejection = 3;
+}
+
+message UnsignedMessage {
+  oneof sub_message {
+    InformationRequest InformationRequest = 1;
+    AuthenticationResponse authenticationResponse = 3;
+  }
+}
+
+message SignedMessage {
+  bytes protobufMessageAsBytes = 2;
+  SignatureType signatureType = 3;
+  bytes signature = 4;
+  bytes keyId = 5;
+  uint32 counter = 6;
+}
+
+message ToVCSECMessage {
+  SignedMessage signedMessage = 1;
+}
+
+message SessionInfo {
+  bytes token = 1;
+  uint32 counter = 2;
+  bytes publicKey = 3;
+}
+
+message SignedMessageStatus {
+  uint32 counter = 1;
+  uint32 signedMessageInformation = 2;
+}
+
+message CommandStatus {
+  uint32 operationStatus = 1;
+  SignedMessageStatus signedMessageStatus = 2;
+}
+
+message FromVCSECMessage {
+  oneof sub_message {
+    SessionInfo sessionInfo = 2;
+    AuthenticationRequest authenticationRequest = 3;
+    CommandStatus commandStatus = 4;
+  }
+}

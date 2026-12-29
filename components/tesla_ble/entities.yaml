@@ -148,6 +148,7 @@ switch:  # on, off
   defrost_mode: {name: Defrost, state: climate_state.defrost_mode.type, convert: x != CarServer_ClimateState_DefrostMode_Off_tag, commands: ["SetPreconditioningMax(true, false)", "SetPreconditioningMax(false, false)"], icon: "mdi:snowflake-melt"}
   sentry_mode_state: {name: Sentry mode, state: closures_state.sentry_mode_state.type, convert: x != CarServer_ClosuresState_SentryModeState_Off_tag, commands: [SetSentryMode(true), SetSentryMode(false)], icon: "mdi:shield-car"}
   steering_wheel_heater: {state: climate_state.steering_wheel_heater, commands: [SetSteeringWheelHeater(true), SetSteeringWheelHeater(false)], icon: "mdi:steering"}
+  passive_entry: {hub: set_passive_entry, icon: "mdi:key-wireless", entity_category: config}
 
 cover:  # open, close
   charge_port: {state: body.closureStatuses.chargePort, commands: [ChargePortOpen, ChargePortClose], device_class: door, icon: "mdi:ev-plug-ccs2"}

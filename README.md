@@ -268,6 +268,10 @@ ESP32 can connect to three Bluetooth devices by default, and each car is one of 
   [streaming](#streaming), the car that this was tested with fell asleep 12 to 14 minutes after it was locked.
 - Sending a command wakes the car up if needed, which takes about 5 seconds. The door lock works without waking it. A
   command that can't be delivered within 30 seconds is dropped.
+- **Passive entry** defaults to off on boot (`restore_mode: ALWAYS_OFF`) and requires a `driver` or `owner` key. While
+  it is on, the ESP32 answers the car's Bluetooth proximity requests like a phone key, so pulling a door handle unlocks
+  the car and pressing the brake allows driving when the board is close enough. Leaving it on is equivalent to leaving a
+  key beside the car, and Bluetooth relay attacks apply — turn it on only when needed (for example from automations).
 - When the car is away, values become unknown. Switches, covers and the climate's mode keep their last state, because
   ESPHome can't show them as unknown.
 

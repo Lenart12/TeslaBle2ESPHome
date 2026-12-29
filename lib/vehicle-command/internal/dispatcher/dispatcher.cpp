@@ -245,7 +245,12 @@ bool Dispatcher::ProcessNext() {
     return false;
   universal::RoutableMessage message;
   if (error err = proto::Unmarshal(*messageBytes, &message)) {
-    LOG_WARNING("Dropping unparseable message: %s", err->String().c_str());
+    // Deviation from upstream: forward unwrapped FromVCSECMessage frames if a handler consumes them.
+    if (this->onUnwrapped == nullptr || !this->onUnwrapped(*messageBytes))
+      LOG_WARNING("Dropping unparseable message: %s", err->String().c_str());
+  } else if (!message.has_from_destination && !message.has_to_destination && this->onUnwrapped != nullptr &&
+             this->onUnwrapped(*messageBytes)) {
+    // Deviation from upstream: consumed as an unwrapped FromVCSECMessage.
   } else {
     this->process_(std::move(message));
   }

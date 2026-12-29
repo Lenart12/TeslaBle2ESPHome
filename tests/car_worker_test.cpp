@@ -8,6 +8,7 @@
 #include <unistd.h>
 
 #include "car_worker.h"
+#include "passive_auth_proto.h"
 #include "stream_proto.h"
 #include "testing.h"
 #include "verifier.h"
@@ -159,10 +160,12 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
   using Message = ::tesla::universal::RoutableMessage;
   using Tamper = std::function<void(const Message &request, Message &reply)>;
 
-  explicit FakeCar(const bytes &esp_key = {}, const bytes &known_car = {}, bool paired = true, Tamper tamper = {})
+  explicit FakeCar(const bytes &esp_key = {}, const bytes &known_car = {}, bool paired = true, Tamper tamper = {},
+                   uint32_t saved_counter = 0)
       : tamper(std::move(tamper)), worker(VIN, this, this), paired(paired) {
     this->worker.stored_key = esp_key;
     this->worker.car_key = known_car;
+    this->worker.legacy_counter = saved_counter;
     this->worker.offline_delay = ms(200);
     this->worker.retry_delay = this->worker.unpaired_interval = ms(20);
     this->worker.poll_timeout = ms(500);
@@ -200,8 +203,10 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
     namespace proto = ::tesla::proto;
     universal::RoutableMessage request, reply;
     CHECK_OK(proto::Unmarshal(data, &request));
-    if (!request.has_to_destination)
-      return;  // a pairing request
+    if (!request.has_to_destination) {
+      this->handle_legacy_vcsec(data);
+      return;
+    }
     const auto domain = universal::ToDomain(request);
     const auto uuid = proto::GetBytes(request.uuid);
     universal::SetRoutingAddress(&reply.has_to_destination, &reply.to_destination,
@@ -228,20 +233,36 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
                           ->sig_type.session_info_tag.tag,
                       verifier->session->SessionInfoHMAC(::tesla::AsBytes(VIN), uuid, encoded).first);
     } else if (universal::GetSignatureData(request) == nullptr) {
-      ::tesla::vcsec::FromVCSECMessage status;
-      status.which_sub_message = VCSEC_FromVCSECMessage_vehicleStatus_tag;
-      status.sub_message.vehicleStatus.vehicleSleepStatus =
-          this->asleep ? VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_ASLEEP
-                       : VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_AWAKE;
-      status.sub_message.vehicleStatus.vehicleLockState =
-          this->locked ? VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED
-                       : VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_UNLOCKED;
-      if (this->port_open) {
-        status.sub_message.vehicleStatus.has_closureStatuses = true;
-        status.sub_message.vehicleStatus.closureStatuses.chargePort = VCSEC_ClosureState_E_CLOSURESTATE_OPEN;
+      proto::Message<PassiveAuth_UnsignedMessage> info_req;
+      if (proto::Unmarshal(universal::GetProtobufMessageAsBytes(request), &info_req) == nullptr &&
+          info_req.which_sub_message == PassiveAuth_UnsignedMessage_InformationRequest_tag &&
+          info_req.sub_message.InformationRequest.informationRequestType ==
+              PassiveAuth_InformationRequestType_INFORMATION_REQUEST_TYPE_GET_SESSION_DATA) {
+        this->session_data_reads++;
+        if (this->on_session_data)
+          this->on_session_data();
+        if (this->drop_session_data)
+          return;
+        proto::Message<PassiveAuth_FromVCSECMessage> info_reply;
+        info_reply.which_sub_message = PassiveAuth_FromVCSECMessage_sessionInfo_tag;
+        info_reply.sub_message.sessionInfo.counter = this->legacy_counter.load();
+        universal::SetProtobufMessageAsBytes(&reply, proto::Marshal(info_reply).first);
+      } else {
+        ::tesla::vcsec::FromVCSECMessage status;
+        status.which_sub_message = VCSEC_FromVCSECMessage_vehicleStatus_tag;
+        status.sub_message.vehicleStatus.vehicleSleepStatus =
+            this->asleep ? VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_ASLEEP
+                         : VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_AWAKE;
+        status.sub_message.vehicleStatus.vehicleLockState =
+            this->locked ? VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_LOCKED
+                         : VCSEC_VehicleLockState_E_VEHICLELOCKSTATE_UNLOCKED;
+        if (this->port_open) {
+          status.sub_message.vehicleStatus.has_closureStatuses = true;
+          status.sub_message.vehicleStatus.closureStatuses.chargePort = VCSEC_ClosureState_E_CLOSURESTATE_OPEN;
+        }
+        this->body_reads++;
+        universal::SetProtobufMessageAsBytes(&reply, proto::Marshal(status).first);
       }
-      this->body_reads++;
-      universal::SetProtobufMessageAsBytes(&reply, proto::Marshal(status).first);
     } else if (!this->paired) {
       reply.has_signedMessageStatus = true;
       reply.signedMessageStatus.operation_status = UniversalMessage_OperationStatus_E_OPERATIONSTATUS_ERROR;
@@ -297,11 +318,94 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
     this->send_frame(reply);
   }
 
-  void send_frame(const ::tesla::universal::RoutableMessage &message) {
-    bytes out = ::tesla::proto::Marshal(message).first;
-    const uint8_t size[] = {uint8_t(out.size() >> 8), uint8_t(out.size())};
-    out.insert(out.begin(), size, size + 2);
+  void send_raw_frame(ByteView payload) {
+    bytes out;
+    out.reserve(2 + payload.size());
+    out.push_back(uint8_t(payload.size() >> 8));
+    out.push_back(uint8_t(payload.size()));
+    out.insert(out.end(), payload.begin(), payload.end());
     this->worker.receive(out);
+  }
+
+  void send_frame(const ::tesla::universal::RoutableMessage &message) {
+    this->send_raw_frame(::tesla::proto::Marshal(message).first);
+  }
+
+  void send_auth_request(ByteView token, PassiveAuth_AuthenticationLevel level, bool unwrapped) {
+    namespace universal = ::tesla::universal;
+    namespace proto = ::tesla::proto;
+    {
+      std::lock_guard<std::mutex> lock(this->mutex);
+      this->active_auth_token.assign(token.begin(), token.end());
+    }
+    proto::Message<PassiveAuth_FromVCSECMessage> msg;
+    msg.which_sub_message = PassiveAuth_FromVCSECMessage_authenticationRequest_tag;
+    auto &req = msg.sub_message.authenticationRequest;
+    req.has_sessionInfo = true;
+    proto::SetBytes(req.sessionInfo.token, token);
+    req.requestedLevel = level;
+    const bytes encoded = proto::Marshal(msg).first;
+    if (unwrapped) {
+      this->send_raw_frame(encoded);
+    } else {
+      universal::RoutableMessage env;
+      universal::SetDomain(&env.has_from_destination, &env.from_destination, ::tesla::protocol::DomainVCSEC);
+      universal::SetDomain(&env.has_to_destination, &env.to_destination, UniversalMessage_Domain_DOMAIN_BROADCAST);
+      universal::SetProtobufMessageAsBytes(&env, encoded);
+      this->send_frame(env);
+    }
+  }
+
+  void handle_legacy_vcsec(const bytes &data) {
+    namespace proto = ::tesla::proto;
+    proto::Message<PassiveAuth_ToVCSECMessage> env;
+    if (proto::Unmarshal(data, &env) != nullptr || !env.has_signedMessage)
+      return;
+    const auto &sm = env.signedMessage;
+    if (sm.signatureType != PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM &&
+        sm.signatureType != PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM_TOKEN)
+      return;  // e.g. PRESENT_KEY pairing request
+    auto it = this->verifiers.find(::tesla::protocol::DomainVCSEC);
+    if (it == this->verifiers.end() || it->second == nullptr)
+      return;
+    const auto send_status = [&](uint32_t op_status, uint32_t counter, uint32_t info) {
+      proto::Message<PassiveAuth_FromVCSECMessage> reply;
+      reply.which_sub_message = PassiveAuth_FromVCSECMessage_commandStatus_tag;
+      reply.sub_message.commandStatus.operationStatus = op_status;
+      reply.sub_message.commandStatus.has_signedMessageStatus = true;
+      reply.sub_message.commandStatus.signedMessageStatus.counter = counter;
+      reply.sub_message.commandStatus.signedMessageStatus.signedMessageInformation = info;
+      this->send_raw_frame(proto::Marshal(reply).first);
+    };
+    if (sm.counter <= this->legacy_counter.load()) {
+      send_status(VCSEC_OperationStatus_E_OPERATIONSTATUS_ERROR, sm.counter, passive_auth::kFaultIvSmallerThanExpected);
+      return;
+    }
+    const std::array<uint8_t, 4> iv = {
+        uint8_t((sm.counter >> 24) & 0xFF),
+        uint8_t((sm.counter >> 16) & 0xFF),
+        uint8_t((sm.counter >> 8) & 0xFF),
+        uint8_t(sm.counter & 0xFF),
+    };
+    bytes aad;
+    if (sm.signatureType == PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM_TOKEN) {
+      std::lock_guard<std::mutex> lock(this->mutex);
+      aad = this->active_auth_token;
+    }
+    auto [pt, err] = it->second->session->Decrypt(iv, proto::GetBytes(sm.protobufMessageAsBytes), aad,
+                                                  proto::GetBytes(sm.signature));
+    CHECK_OK(err);
+    proto::Message<PassiveAuth_UnsignedMessage> umsg;
+    CHECK_OK(proto::Unmarshal(pt, &umsg));
+    CHECK(umsg.which_sub_message == PassiveAuth_UnsignedMessage_authenticationResponse_tag);
+    this->legacy_counter = sm.counter;
+    {
+      std::lock_guard<std::mutex> lock(this->mutex);
+      this->passive_responses.push_back({sm.counter, sm.signatureType,
+                                         umsg.sub_message.authenticationResponse.authenticationLevel,
+                                         umsg.sub_message.authenticationResponse.authenticationRejection});
+    }
+    send_status(VCSEC_OperationStatus_E_OPERATIONSTATUS_OK, sm.counter, 0);
   }
 
   void send_vcsec_broadcast(const BodyStatus &status) {
@@ -492,6 +596,15 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
       return nullptr;
     const bytes message(this->incoming.begin() + 2, this->incoming.end());
     this->incoming.clear();
+    if (this->fail_legacy_writes > 0) {
+      ::tesla::proto::Message<PassiveAuth_ToVCSECMessage> env;
+      if (::tesla::proto::Unmarshal(message, &env) == nullptr && env.has_signedMessage &&
+          (env.signedMessage.signatureType == PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM ||
+           env.signedMessage.signatureType == PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM_TOKEN)) {
+        this->fail_legacy_writes--;
+        return ::tesla::errors::New("simulated write error");
+      }
+    }
     if (!this->deaf)
       this->answer(message);
     return nullptr;
@@ -533,6 +646,7 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
     this->car_key = value;
     this->car_keys++;
   }
+  void on_legacy_counter(uint32_t counter) override { this->saved_legacy_counter = counter; }
 
   const Tamper tamper;
   CarWorker worker;
@@ -548,9 +662,21 @@ struct FakeCar : ::tesla::ble::Client, CarEvents {
   std::atomic<bool> reject_stream{false}, suppress_initial_push{false};
   std::atomic<bool> mute{false};  // no answer when asked for the tire pressure
   std::atomic<int> ignore{0};  // how many of the next requests to infotainment get no answer
-  std::atomic<int> polls{0}, commands{0}, body_reads{0}, infotainment_get_states{0};
+  struct PassiveRecord {
+    uint32_t counter;
+    PassiveAuth_SignatureType sig_type;
+    PassiveAuth_AuthenticationLevel level;
+    PassiveAuth_AuthenticationRejection rejection;
+  };
+  std::atomic<bool> drop_session_data{false};
+  std::function<void()> on_session_data;
+  std::atomic<int> fail_legacy_writes{0};
+  std::atomic<uint32_t> saved_legacy_counter{0};
+  std::atomic<int> polls{0}, commands{0}, body_reads{0}, infotainment_get_states{0}, session_data_reads{0};
   std::atomic<int> stream_acks{0}, stream_cancels{0}, stream_ts{0};
-  std::atomic<uint32_t> last_ack_mask{0};
+  std::atomic<uint32_t> last_ack_mask{0}, legacy_counter{0};
+  bytes active_auth_token;
+  std::vector<PassiveRecord> passive_responses;
   bool connected{false};
   int connects{0}, car_keys{0};
   std::optional<BodyStatus> body;
@@ -1653,4 +1779,289 @@ TEST(WorkerStreamKeepsAPushThatArrivesDuringRenewal) {
     return charge != nullptr &&
            charge->charge_state.charging_state.which_type == CarServer_ChargeState_ChargingState_Stopped_tag;
   }));
+}
+
+TEST(WorkerPassiveEntryOffIgnoresChallenges) {
+  FakeCar car;
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  const bytes token(20, 0x42);
+  car.send_auth_request(token, PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, true);
+  car.send_auth_request(token, PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  std::this_thread::sleep_for(ms(80));
+  std::lock_guard<std::mutex> lock(car.mutex);
+  CHECK(car.passive_responses.empty());
+  CHECK(car.session_data_reads == 0);
+}
+
+TEST(WorkerPassiveEntryAnswersUnwrappedAndWrappedChallenges) {
+  FakeCar car;
+  car.legacy_counter = 10;
+  car.worker.set_passive_entry(true);
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  // Initial toggle-on prompt may have already synced counter and sent NONE; now test unwrapped + wrapped challenges.
+  REQUIRE(car.wait([&] { return car.session_data_reads >= 1; }));
+  const size_t base = [&] {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    return car.passive_responses.size();
+  }();
+  const uint32_t counter_before = car.legacy_counter.load();
+
+  const bytes tok1(20, 0x11);
+  car.send_auth_request(tok1, PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, true);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == base + 1; }));
+  // Repeating the same token must not produce a duplicate reply.
+  car.send_auth_request(tok1, PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  std::this_thread::sleep_for(ms(60));
+  {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    CHECK(car.passive_responses.size() == base + 1);
+    const auto &r = car.passive_responses.back();
+    CHECK(r.counter == counter_before + 1);
+    CHECK(r.sig_type == PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM_TOKEN);
+    CHECK(r.level == PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE);
+    CHECK(r.rejection == PassiveAuth_AuthenticationRejection_AUTHENTICATIONREJECTION_NONE);
+  }
+
+  const bytes tok2(20, 0x22);
+  car.send_auth_request(tok2, PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_UNLOCK, false);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == base + 2; }));
+  std::lock_guard<std::mutex> lock(car.mutex);
+  const auto &r2 = car.passive_responses.back();
+  CHECK(r2.counter == counter_before + 2);
+  CHECK(r2.level == PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_UNLOCK);
+}
+
+TEST(WorkerPassiveEntryDoesNotAnswerUnverifiedCar) {
+  bytes esp_key, car_key;
+  {
+    FakeCar car;
+    REQUIRE(car.wait([&] { return car.connected && car.car_key.size() == 65; }));
+    esp_key = car.esp_key;
+    car_key = car.car_key;
+  }
+  FakeCar impostor(esp_key, car_key);
+  impostor.worker.set_passive_entry(true);
+  REQUIRE(impostor.wait([&] { return impostor.poll_error.find("not the car that was paired") != std::string::npos; }));
+  impostor.send_auth_request(bytes(20, 0xAA), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, true);
+  std::this_thread::sleep_for(ms(80));
+  std::lock_guard<std::mutex> lock(impostor.mutex);
+  CHECK(impostor.passive_responses.empty());
+}
+
+TEST(WorkerPassiveEntryToggleOnPromptsAndToggleOffRevokes) {
+  FakeCar car;
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  // Toggling ON while connected without a fresh token prompts VCSEC with NONE (AES_GCM).
+  car.worker.set_passive_entry(true);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 1; }));
+  {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    const auto &r = car.passive_responses[0];
+    CHECK(r.sig_type == PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM);
+    CHECK(r.level == PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_NONE);
+  }
+  // Toggling OFF after passive use immediately prompts VCSEC with NONE so we can revoke with PASSIVE_DISABLED.
+  car.worker.set_passive_entry(false);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 2; }));
+  {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    const auto &r2 = car.passive_responses[1];
+    CHECK(r2.sig_type == PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM);
+    CHECK(r2.level == PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_NONE);
+    CHECK(r2.rejection == PassiveAuth_AuthenticationRejection_AUTHENTICATIONREJECTION_NONE);
+  }
+  car.send_auth_request(bytes(20, 0x33), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 3; }));
+  std::lock_guard<std::mutex> lock(car.mutex);
+  const auto &r3 = car.passive_responses[2];
+  CHECK(r3.sig_type == PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM_TOKEN);
+  CHECK(r3.level == PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_NONE);
+  CHECK(r3.rejection == PassiveAuth_AuthenticationRejection_AUTHENTICATIONREJECTION_PASSIVE_DISABLED);
+}
+
+TEST(WorkerPassiveEntryToggleOffDuringSyncDoesNotSendDrive) {
+  FakeCar car;
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  car.on_session_data = [&] { car.worker.set_passive_entry(false); };
+  car.send_auth_request(bytes(20, 0x44), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  car.worker.set_passive_entry(true);
+  REQUIRE(car.wait([&] { return car.session_data_reads == 1; }));
+  std::this_thread::sleep_for(ms(80));
+  std::lock_guard<std::mutex> lock(car.mutex);
+  CHECK(car.passive_responses.empty());
+}
+
+TEST(WorkerPassiveEntryResyncsCounterAfterIvFault) {
+  FakeCar car;
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  car.worker.set_passive_entry(true);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 1; }));
+  // Advance the car's counter ahead so the first attempt hits FAULT_IV_SMALLER_THAN_EXPECTED.
+  // The worker must resync via GET_SESSION_DATA and retry the same challenge once, succeeding with counter 51.
+  const int syncs_before = car.session_data_reads.load();
+  car.legacy_counter = 50;
+  car.send_auth_request(bytes(20, 0x55), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 2; }));
+  {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    CHECK(car.session_data_reads > syncs_before);
+    CHECK(car.passive_responses.back().counter == 51);
+    CHECK(car.passive_responses.back().level == PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE);
+  }
+  // Switched OFF with the counter behind again: must also resync and send PASSIVE_DISABLED.
+  car.worker.set_passive_entry(false);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 3; }));  // immediate NONE prompt
+  const int syncs_off = car.session_data_reads.load();
+  car.legacy_counter = 90;
+  car.send_auth_request(bytes(20, 0x66), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 4; }));
+  std::lock_guard<std::mutex> lock(car.mutex);
+  CHECK(car.session_data_reads > syncs_off);
+  CHECK(car.passive_responses.back().counter == 91);
+  CHECK(car.passive_responses.back().rejection ==
+        PassiveAuth_AuthenticationRejection_AUTHENTICATIONREJECTION_PASSIVE_DISABLED);
+}
+
+TEST(WorkerPassiveEntryAnswersDuringSlowPollAndCommand) {
+  FakeCar car;
+  car.worker.answer_timeout = ms(400);
+  car.worker.poll_timeout = ms(2000);
+  car.worker.result_timeout = ms(800);
+  car.worker.set_passive_entry(true);
+  REQUIRE(car.wait([&] { return car.connected && car.session_data_reads >= 1; }));
+  const size_t base = [&] {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    return car.passive_responses.size();
+  }();
+
+  // Stall polling on TirePressure (no reply for 2 * 400 ms) and send a challenge mid-poll.
+  car.mute = true;
+  std::this_thread::sleep_for(ms(60));
+  const auto poll_t0 = go::Now();
+  car.send_auth_request(bytes(20, 0x71), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == base + 1; }));
+  CHECK(go::Since(poll_t0) < ms(250));
+  car.mute = false;
+
+  // Stall an infotainment command (ignore replies) and send a challenge mid-command.
+  car.ignore = 5;
+  CHECK(car.worker.send({"SlowHonk", Target::INFOTAINMENT,
+                         [](Vehicle &v, const Context &ctx) { return v.HonkHorn(ctx); }}));
+  std::this_thread::sleep_for(ms(40));
+  const auto cmd_t0 = go::Now();
+  car.send_auth_request(bytes(20, 0x72), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == base + 2; }));
+  CHECK(go::Since(cmd_t0) < ms(250));
+  car.ignore = 0;
+}
+
+TEST(WorkerPassiveEntryIgnoresUntrustedCountersAndRefusesWrap) {
+  namespace proto = ::tesla::proto;
+  FakeCar car({}, {}, false);  // start unpaired so verified_ is false
+  REQUIRE(car.wait([&] { return !car.poll_error.empty(); }));
+  // Inject unsolicited SessionInfo and CommandStatus with 0xFFFFFFFE before verification.
+  proto::Message<PassiveAuth_FromVCSECMessage> spoof_si;
+  spoof_si.which_sub_message = PassiveAuth_FromVCSECMessage_sessionInfo_tag;
+  spoof_si.sub_message.sessionInfo.counter = 0xFFFFFFFEu;
+  car.send_raw_frame(proto::Marshal(spoof_si).first);
+  proto::Message<PassiveAuth_FromVCSECMessage> spoof_cs;
+  spoof_cs.which_sub_message = PassiveAuth_FromVCSECMessage_commandStatus_tag;
+  spoof_cs.sub_message.commandStatus.operationStatus = VCSEC_OperationStatus_E_OPERATIONSTATUS_OK;
+  spoof_cs.sub_message.commandStatus.has_signedMessageStatus = true;
+  spoof_cs.sub_message.commandStatus.signedMessageStatus.counter = 0xFFFFFFFEu;
+  car.send_raw_frame(proto::Marshal(spoof_cs).first);
+  std::this_thread::sleep_for(ms(50));
+
+  // Now pair and verify; counter must start from the car's true value (0 -> 1), not 0xFFFFFFFF.
+  car.paired = true;
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  car.worker.set_passive_entry(true);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 1; }));
+  CHECK(car.passive_responses[0].counter == 1);
+
+  // If the car reports UINT32_MAX, the worker must refuse to send rather than wrap to 0.
+  car.worker.link_down();
+  REQUIRE(car.wait([&] { return !car.connected; }));
+  car.legacy_counter = std::numeric_limits<uint32_t>::max();
+  car.worker.link_up(247);
+  REQUIRE(car.wait([&] { return car.connected && car.session_data_reads >= 2; }));
+  car.send_auth_request(bytes(20, 0x81), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  std::this_thread::sleep_for(ms(80));
+  std::lock_guard<std::mutex> lock(car.mutex);
+  CHECK(car.passive_responses.size() == 1);
+}
+
+TEST(WorkerPassiveEntryNeverReusesIvAfterFailedSyncOrReboot) {
+  bytes esp_key, car_key;
+  uint32_t saved_ctr = 0;
+  {
+    FakeCar car;
+    car.drop_session_data = true;
+    REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+    car.worker.set_passive_entry(true);
+    car.send_auth_request(bytes(20, 0x91), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+    REQUIRE(car.wait([&] { return car.session_data_reads >= 2; }));
+    std::this_thread::sleep_for(ms(40));
+    // Must not send with counter 1 while sync is failing.
+    {
+      std::lock_guard<std::mutex> lock(car.mutex);
+      CHECK(car.passive_responses.empty());
+    }
+    // Once sync succeeds, answering works and persists a monotonic high-water mark.
+    car.drop_session_data = false;
+    car.send_auth_request(bytes(20, 0x92), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+    REQUIRE(car.wait([&] { return car.passive_responses.size() == 1; }));
+    CHECK(car.passive_responses[0].counter == 1);
+    saved_ctr = car.saved_legacy_counter.load();
+    CHECK(saved_ctr > 1);
+    esp_key = car.esp_key;
+    car_key = car.car_key;
+  }
+  // After reboot with persisted high-water mark, even a forged low SessionInfo (counter=0) cannot reuse an earlier IV.
+  FakeCar rebooted(esp_key, {}, true, {}, saved_ctr);
+  rebooted.legacy_counter = 0;
+  REQUIRE(rebooted.wait([&] { return rebooted.connected && rebooted.body.has_value(); }));
+  rebooted.worker.set_passive_entry(true);
+  rebooted.send_auth_request(bytes(20, 0x93), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  REQUIRE(rebooted.wait([&] { return rebooted.passive_responses.size() >= 1; }));
+  std::lock_guard<std::mutex> lock(rebooted.mutex);
+  CHECK(rebooted.passive_responses[0].counter > saved_ctr);
+}
+
+TEST(WorkerPassiveEntryRetriesWriteFailureAndIgnoresNoneLevel) {
+  FakeCar car;
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  car.worker.set_passive_entry(true);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 1; }));
+
+  // Missing / NONE requestedLevel must be ignored rather than upgraded to DRIVE.
+  car.send_auth_request(bytes(20, 0xA1), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_NONE, false);
+  std::this_thread::sleep_for(ms(60));
+  {
+    std::lock_guard<std::mutex> lock(car.mutex);
+    CHECK(car.passive_responses.size() == 1);
+  }
+
+  // A failed write leaves the token pending and advances the counter on retry (no IV reuse).
+  const uint32_t ctr_before = car.legacy_counter.load();
+  car.fail_legacy_writes = 1;
+  car.send_auth_request(bytes(20, 0xA2), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 2; }));
+  std::lock_guard<std::mutex> lock(car.mutex);
+  CHECK(car.fail_legacy_writes == 0);
+  CHECK(car.passive_responses.back().counter == ctr_before + 2);
+  CHECK(car.passive_responses.back().level == PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE);
+}
+
+TEST(WorkerPassiveEntryStopsWhenUnpaired) {
+  FakeCar car;
+  REQUIRE(car.wait([&] { return car.connected && car.body.has_value(); }));
+  car.worker.set_passive_entry(true);
+  REQUIRE(car.wait([&] { return car.passive_responses.size() == 1; }));
+  car.paired = false;
+  REQUIRE(car.wait([&] { return !car.connected; }));
+  car.send_auth_request(bytes(20, 0xB1), PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_DRIVE, false);
+  std::this_thread::sleep_for(ms(80));
+  std::lock_guard<std::mutex> lock(car.mutex);
+  CHECK(car.passive_responses.size() == 1);
 }

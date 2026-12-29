@@ -3,11 +3,13 @@
 // library blocks while it waits. It doesn't use ESPHome, so lib/vehicle-command/test can run it on a PC.
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
 
+#include "passive_auth.pb.h"
 #include "pkg/connector/ble/ble.h"
 #include "pkg/vehicle/vehicle.h"
 #include "poll_group.h"
@@ -58,6 +60,8 @@ class CarEvents {
   virtual void on_new_key(const bytes &key) = 0;
   /// The first session after pairing: from now on, only this car is trusted.
   virtual void on_car_key(const bytes &key) = 0;
+  /// Monotonic high-water mark for the legacy VCSEC passive-entry counter.
+  virtual void on_legacy_counter(uint32_t counter) {}
 };
 
 class CarWorker {
@@ -73,6 +77,7 @@ class CarWorker {
   bool streaming{false};  // live CarServer pushes while awake and active; cancelled when idle so the car sleeps
   bytes stored_key;
   bytes car_key;  // the public key of the car's body controller, or empty to trust the next car
+  uint32_t legacy_counter{0};  // high-water mark for legacy VCSEC passive-entry counter
   Keys_Role role{Keys_Role_ROLE_DRIVER};
   ::tesla::go::Duration offline_delay{std::chrono::seconds(2)};     // without a beacon, which the car sends all the time
   ::tesla::go::Duration connect_timeout{std::chrono::seconds(20)};  // once there is a beacon
@@ -101,6 +106,8 @@ class CarWorker {
   /// Queues a command and interrupts polling. Returns false if too many are waiting.
   bool send(Operation &&operation);
   bool pair();
+  /// Enables or disables answering the car's passive-entry authentication requests.
+  void set_passive_entry(bool enabled);
 
   /// The thread's body. Returns only after stop().
   void run();
@@ -127,6 +134,16 @@ class CarWorker {
   void set_poll_context_(const Context &ctx);
   void cancel_poll_();
   void on_broadcast_(const ::tesla::universal::RoutableMessage &message);
+  bool handle_passive_vcsec_(ByteView raw);
+  bool has_fresh_token_() const;
+  ::tesla::go::Time next_passive_wake_() const;
+  error ensure_legacy_session_(Vehicle &vehicle);
+  bool sync_legacy_counter_(const Context &link, Vehicle &vehicle);
+  error send_passive_response_(const Context &ctx, PassiveAuth_AuthenticationLevel level,
+                               PassiveAuth_AuthenticationRejection rejection, PassiveAuth_SignatureType sig_type,
+                               ByteView token_aad);
+  void maintain_passive_entry_(const Context &link, Vehicle &vehicle);
+  void invalidate_verification_(Vehicle &vehicle);
   uint32_t streamable_mask_() const;
   bool should_stream_() const;
   bool is_group_streamed_(StateCategory category) const;
@@ -144,17 +161,23 @@ class CarWorker {
   void send_stream_ack_(const Context &link, Vehicle &vehicle);
   void clear_stream_();
 
-  /// Keeps the stream alive while the worker waits for something else, such as a slow read or a command.
-  struct StreamTimer : ::tesla::go::Timer {
-    StreamTimer(CarWorker *worker, const Context &link, Vehicle &vehicle)
+  /// Runs stream keepalives and passive-entry responses while the worker waits for a slow poll or command.
+  struct WorkerTimer : ::tesla::go::Timer {
+    WorkerTimer(CarWorker *worker, const Context &link, Vehicle &vehicle)
         : worker(worker), link(link), vehicle(vehicle) {}
     ::tesla::go::Time WakeAt() const override {
-      return this->worker->stream_recv_ != nullptr && !this->firing ? this->worker->stream_next_keepalive_
-                                                                    : ::tesla::go::Time::max();
+      if (this->firing)
+        return ::tesla::go::Time::max();
+      const auto stream_at =
+          this->worker->stream_recv_ != nullptr ? this->worker->stream_next_keepalive_ : ::tesla::go::Time::max();
+      return std::min(stream_at, this->worker->next_passive_wake_());
     }
     void Fire() override {
       this->firing = true;  // sending can wait too, and must not start another one inside
-      this->worker->keep_stream_alive_(this->link, this->vehicle);
+      if (this->worker->stream_recv_ != nullptr && ::tesla::go::Now() >= this->worker->stream_next_keepalive_)
+        this->worker->keep_stream_alive_(this->link, this->vehicle);
+      if (::tesla::go::Now() >= this->worker->next_passive_wake_())
+        this->worker->maintain_passive_entry_(this->link, this->vehicle);
       this->firing = false;
     }
     CarWorker *worker;
@@ -171,6 +194,9 @@ class CarWorker {
   ::tesla::go::Chan<Operation> operations_{12};
   ::tesla::go::Chan<::tesla::go::Empty> broadcast_wake_{1};
   ::tesla::go::Chan<::tesla::universal::RoutableMessage> no_stream_{1};
+  std::atomic<bool> passive_entry_{false};
+  std::atomic<bool> passive_prompt_pending_{false};
+  std::atomic<bool> passive_revoke_pending_{false};
   Context stop_{Context::WithCancel(Context::Background())};
   Context link_{Context::Background()};  // main loop only
   std::mutex poll_mutex_;
@@ -206,6 +232,23 @@ class CarWorker {
   ::tesla::go::Time stream_stage_deadline_{};
   ::tesla::go::Time stream_retry_at_{};
   ::tesla::go::Time stream_change_until_{};
+
+  // Passive-entry state (worker only)
+  enum class PassiveAction : uint8_t { NONE, TOKEN, PROMPT, REVOKE };
+  std::shared_ptr<::tesla::authentication::NativeSession> legacy_session_;
+  bytes legacy_key_id_;
+  uint32_t legacy_counter_{0};
+  uint32_t legacy_counter_persisted_{0};
+  bool legacy_counter_synced_{false};
+  bool passive_used_on_link_{false};
+  bytes last_auth_token_;
+  bytes last_answered_token_;
+  PassiveAuth_AuthenticationLevel last_auth_level_{PassiveAuth_AuthenticationLevel_AUTHENTICATION_LEVEL_NONE};
+  ::tesla::go::Time last_auth_rx_at_{};
+  ::tesla::go::Time legacy_passive_retry_at_{};
+  PassiveAction last_passive_action_{PassiveAction::NONE};
+  uint8_t passive_iv_retry_count_{0};
+  bool auth_request_pending_{false};
 };
 
 }  // namespace esphome::tesla_ble
