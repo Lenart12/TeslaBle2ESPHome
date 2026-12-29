@@ -141,7 +141,7 @@ button:
   schedule_software_update: {name: Install software update, commands: ["ScheduleSoftwareUpdate(::tesla::go::seconds(0))"], icon: "mdi:update", entity_category: diagnostic}
   cancel_software_update: {commands: [CancelSoftwareUpdate], icon: "mdi:cancel", entity_category: diagnostic}
   wakeup: {name: Wake up, commands: [Wakeup], body: true, icon: "mdi:whistle", entity_category: diagnostic}
-  pair: {hub: pair, icon: "mdi:key-plus", entity_category: diagnostic}
+  pair: {hub: pair, icon: "mdi:key-plus", entity_category: config}
 
 switch:  # on, off
   charge_enable_request: {name: Charging, state: charge_state.charge_enable_request, commands: [ChargeStart, ChargeStop], icon: "mdi:ev-station"}
