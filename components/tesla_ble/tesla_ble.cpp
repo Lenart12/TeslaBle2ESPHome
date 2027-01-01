@@ -6,6 +6,10 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <pthread.h>
+#ifdef USE_TESLA_BLE_DEBUG
+#include <cstring>
+#include <mutex>
+#endif
 
 #include "esphome/core/log.h"
 #include "go/log.h"
@@ -14,11 +18,30 @@ namespace esphome::tesla_ble {
 
 ESPHOME_LOG_TAG(TAG, "tesla_ble");
 
+#ifdef USE_TESLA_BLE_DEBUG
+static std::mutex g_debug_hubs_mutex;
+static std::vector<TeslaBLE *> g_debug_hubs;
+
+static std::string trim_debug_text(const std::string &text, size_t max_len = 200) {
+  if (text.size() <= max_len)
+    return text;
+  return text.substr(0, max_len - 3) + "...";
+}
+#endif
+
 static void log_library_message(::tesla::log::Level level, const char *message) {
   switch (level) {
     case ::tesla::log::Level::ERROR:
     case ::tesla::log::Level::WARNING:
       ESP_LOGW(TAG, "%s", message);
+#ifdef USE_TESLA_BLE_DEBUG
+      if (strstr(message, "Dropping ") != nullptr || strstr(message, "Error decrypting ") != nullptr ||
+          strstr(message, "Discarding ") != nullptr) {
+        std::lock_guard<std::mutex> lock(g_debug_hubs_mutex);
+        for (auto *hub : g_debug_hubs)
+          hub->on_debug_dropped_packet(message);
+      }
+#endif
       break;
     case ::tesla::log::Level::INFO:  // several lines per poll
       ESP_LOGV(TAG, "%s", message);
@@ -59,10 +82,42 @@ void TeslaBLE::setup() {
 #ifdef USE_BINARY_SENSOR
   if (this->connection_status_binary_sensor_ != nullptr)
     this->connection_status_binary_sensor_->publish_initial_state(false);
+#ifdef USE_TESLA_BLE_DEBUG
+  if (this->debug_streaming_active_binary_sensor_ != nullptr)
+    this->debug_streaming_active_binary_sensor_->publish_initial_state(false);
+#endif
+#endif
+#ifdef USE_SENSOR
+#ifdef USE_TESLA_BLE_DEBUG
+  if (this->debug_stream_pushes_sensor_ != nullptr)
+    set_state(this->debug_stream_pushes_sensor_, 0);
+  if (this->debug_stream_errors_sensor_ != nullptr)
+    set_state(this->debug_stream_errors_sensor_, 0);
+  if (this->debug_ble_reconnects_sensor_ != nullptr)
+    set_state(this->debug_ble_reconnects_sensor_, 0);
+  if (this->debug_dropped_packets_sensor_ != nullptr)
+    set_state(this->debug_dropped_packets_sensor_, 0);
+  if (this->debug_passive_counter_sensor_ != nullptr)
+    set_state(this->debug_passive_counter_sensor_, float(this->worker_.legacy_counter));
+#endif
 #endif
 #ifdef USE_TEXT_SENSOR
   if (this->local_name_text_sensor_ != nullptr)
     this->local_name_text_sensor_->publish_state(this->client_->get_local_name());
+#ifdef USE_TESLA_BLE_DEBUG
+  if (this->debug_last_event_text_sensor_ != nullptr)
+    this->debug_last_event_text_sensor_->publish_state("#0 boot");
+  if (this->debug_last_error_text_sensor_ != nullptr)
+    this->debug_last_error_text_sensor_->publish_state("none");
+  if (this->debug_stream_status_text_sensor_ != nullptr)
+    this->debug_stream_status_text_sensor_->publish_state(this->worker_.streaming ? "offline" : "disabled");
+#endif
+#endif
+#ifdef USE_TESLA_BLE_DEBUG
+  {
+    std::lock_guard<std::mutex> lock(g_debug_hubs_mutex);
+    g_debug_hubs.push_back(this);
+  }
 #endif
 
   esp_pthread_cfg_t config = esp_pthread_get_default_config();
@@ -88,6 +143,9 @@ void TeslaBLE::dump_config() {
                 "  Streaming: %s",
                 this->client_->get_local_name(), this->worker_.stored_key.empty() ? "none yet" : "stored",
                 YESNO(this->worker_.streaming));
+#ifdef USE_TESLA_BLE_DEBUG
+  ESP_LOGCONFIG(TAG, "  Debug: %s", YESNO(this->debug_last_event_text_sensor_ != nullptr));
+#endif
 }
 
 void TeslaBLE::send(Operation &&operation) {
@@ -105,6 +163,9 @@ void TeslaBLE::pair() {
 
 void TeslaBLE::set_passive_entry(bool enabled) {
   ESP_LOGI(TAG, "Passive entry: %s", ONOFF(enabled));
+#ifdef USE_TESLA_BLE_DEBUG
+  this->publish_debug_event_(std::string("passive_set ") + (enabled ? "on" : "off"));
+#endif
   this->worker_.set_passive_entry(enabled);
 }
 
@@ -112,6 +173,10 @@ void TeslaBLE::error_(const std::string &message) {
   ESP_LOGW(TAG, "%s", message.c_str());
   this->status_set_warning();
   this->on_error_.call(message);
+#ifdef USE_TESLA_BLE_DEBUG
+  this->publish_debug_error_(message);
+  this->publish_debug_event_("err: " + message);
+#endif
 }
 
 void TeslaBLE::on_rssi(int8_t rssi) {
@@ -214,6 +279,141 @@ void TeslaBLE::on_legacy_counter(uint32_t counter) {
       ESP_LOGW(TAG, "Could not save passive entry counter");
   });
 }
+
+#ifdef USE_TESLA_BLE_DEBUG
+void TeslaBLE::publish_debug_event_(const std::string &event) {
+#ifdef USE_TEXT_SENSOR
+  if (this->debug_last_event_text_sensor_ != nullptr) {
+    const std::string text = "#" + std::to_string(++this->debug_event_seq_) + " " + trim_debug_text(event);
+    this->debug_last_event_text_sensor_->publish_state(text);
+  }
+#endif
+}
+
+void TeslaBLE::publish_debug_error_(const std::string &error) {
+#ifdef USE_TEXT_SENSOR
+  if (this->debug_last_error_text_sensor_ != nullptr) {
+    const std::string text = "#" + std::to_string(++this->debug_error_seq_) + " " + trim_debug_text(error);
+    this->debug_last_error_text_sensor_->publish_state(text);
+  }
+#endif
+}
+
+void TeslaBLE::sample_worker_stack_() {
+  const uint32_t free_bytes = uint32_t(uxTaskGetStackHighWaterMark(nullptr));
+  uint32_t prev = this->debug_worker_stack_min_.load(std::memory_order_relaxed);
+  while (free_bytes < prev && !this->debug_worker_stack_min_.compare_exchange_weak(prev, free_bytes)) {}
+  if (free_bytes < prev) {
+    this->defer([this, free_bytes]() {
+#ifdef USE_SENSOR
+      if (this->debug_worker_stack_free_sensor_ != nullptr)
+        set_state(this->debug_worker_stack_free_sensor_, float(free_bytes));
+#endif
+    });
+  }
+}
+
+void TeslaBLE::on_debug_event(const std::string &event) {
+  this->sample_worker_stack_();
+  this->defer([this, event]() { this->publish_debug_event_(event); });
+}
+
+void TeslaBLE::on_debug_error(const std::string &error) {
+  this->sample_worker_stack_();
+  this->defer([this, error]() {
+    this->publish_debug_error_(error);
+    this->publish_debug_event_("err: " + error);
+  });
+}
+
+void TeslaBLE::on_debug_stream_state(bool active, const std::string &status) {
+  this->defer([this, active, status]() {
+#ifdef USE_BINARY_SENSOR
+    if (this->debug_streaming_active_binary_sensor_ != nullptr)
+      this->debug_streaming_active_binary_sensor_->publish_state(active);
+#endif
+#ifdef USE_TEXT_SENSOR
+    if (this->debug_stream_status_text_sensor_ != nullptr)
+      set_state(this->debug_stream_status_text_sensor_, status);
+#endif
+  });
+}
+
+void TeslaBLE::on_debug_stream_push() {
+  this->defer([this]() {
+    this->debug_stream_pushes_++;
+#ifdef USE_SENSOR
+    if (this->debug_stream_pushes_sensor_ != nullptr)
+      set_state(this->debug_stream_pushes_sensor_, float(this->debug_stream_pushes_));
+#endif
+  });
+}
+
+void TeslaBLE::on_debug_stream_error(const std::string &error) {
+  this->sample_worker_stack_();
+  this->defer([this, error]() {
+    this->debug_stream_errors_++;
+#ifdef USE_SENSOR
+    if (this->debug_stream_errors_sensor_ != nullptr)
+      set_state(this->debug_stream_errors_sensor_, float(this->debug_stream_errors_));
+#endif
+    this->publish_debug_error_("stream " + error);
+    this->publish_debug_event_("stream_err: " + error);
+  });
+}
+
+void TeslaBLE::on_debug_ble_link(bool up, int mtu) {
+  this->defer([this, up, mtu]() {
+    if (up) {
+      if (this->debug_seen_link_) {
+        this->debug_ble_reconnects_++;
+#ifdef USE_SENSOR
+        if (this->debug_ble_reconnects_sensor_ != nullptr)
+          set_state(this->debug_ble_reconnects_sensor_, float(this->debug_ble_reconnects_));
+#endif
+      }
+      this->debug_seen_link_ = true;
+      this->publish_debug_event_("ble_up mtu=" + std::to_string(mtu));
+    } else {
+      this->publish_debug_event_("ble_down");
+    }
+  });
+}
+
+void TeslaBLE::on_debug_passive_counter(uint32_t counter) {
+  this->defer([this, counter]() {
+#ifdef USE_SENSOR
+    if (this->debug_passive_counter_sensor_ != nullptr)
+      set_state(this->debug_passive_counter_sensor_, float(counter));
+#endif
+  });
+}
+
+void TeslaBLE::on_debug_worker_heartbeat() { this->sample_worker_stack_(); }
+
+void TeslaBLE::on_debug_dropped_packet(const char *message) {
+  this->defer([this, msg = std::string(message)]() {
+    this->debug_dropped_packets_++;
+#ifdef USE_SENSOR
+    if (this->debug_dropped_packets_sensor_ != nullptr)
+      set_state(this->debug_dropped_packets_sensor_, float(this->debug_dropped_packets_));
+#endif
+    this->publish_debug_error_(msg);
+    this->publish_debug_event_("drop: " + msg);
+  });
+}
+
+void TeslaBLE::on_debug_client_event(const std::string &event) {
+  this->defer([this, event]() { this->publish_debug_event_(event); });
+}
+
+void TeslaBLE::on_debug_client_error(const std::string &error) {
+  this->defer([this, error]() {
+    this->publish_debug_error_(error);
+    this->publish_debug_event_("err: " + error);
+  });
+}
+#endif
 
 }  // namespace esphome::tesla_ble
 

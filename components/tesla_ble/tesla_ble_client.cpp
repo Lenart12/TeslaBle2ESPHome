@@ -2,6 +2,10 @@
 
 #ifdef USE_ESP32
 
+#ifdef USE_TESLA_BLE_DEBUG
+#include <cstdio>
+#endif
+
 #include "esphome/core/log.h"
 #include "tesla_ble.h"
 
@@ -53,6 +57,10 @@ bool TeslaBLEClient::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if
     case ESP_GATTC_WRITE_DESCR_EVT:  // the base class subscribed to notifications
       if (param->write.status != ESP_GATT_OK) {
         ESP_LOGW(TAG, "Could not subscribe to the car's messages: status %d", param->write.status);
+#ifdef USE_TESLA_BLE_DEBUG
+        if (this->parent_ != nullptr)
+          this->parent_->on_debug_client_error("ble_sub status=" + std::to_string(param->write.status));
+#endif
         this->disconnect();
         break;
       }
@@ -74,9 +82,22 @@ bool TeslaBLEClient::gattc_event_handler(esp_gattc_cb_event_t event, esp_gatt_if
         break;
       }
       ESP_LOGW(TAG, "Write failed: status %d", param->write.status);
+#ifdef USE_TESLA_BLE_DEBUG
+      if (this->parent_ != nullptr)
+        this->parent_->on_debug_client_error("ble_write status=" + std::to_string(param->write.status));
+#endif
       // A lost link also ends a write with ESP_GATT_ERROR
       this->write_failed_(param->write.status == ESP_GATT_ERROR ? ERR_WRITE_UNCONFIRMED : ERR_WRITE_FAILED);
       break;
+#ifdef USE_TESLA_BLE_DEBUG
+    case ESP_GATTC_DISCONNECT_EVT:
+      if (this->parent_ != nullptr) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "ble_disc 0x%02x", unsigned(param->disconnect.reason));
+        this->parent_->on_debug_client_event(buf);
+      }
+      break;
+#endif
     default:
       break;
   }
@@ -96,6 +117,10 @@ void TeslaBLEClient::discovered_() {
   this->from_vehicle_handle_ = from_vehicle->handle;
   if (esp_err_t err = this->register_for_notify(this->from_vehicle_handle_); err != ESP_OK) {
     ESP_LOGW(TAG, "Could not register for notifications: %s", esp_err_to_name(err));
+#ifdef USE_TESLA_BLE_DEBUG
+    if (this->parent_ != nullptr)
+      this->parent_->on_debug_client_error(std::string("ble_notify ") + esp_err_to_name(err));
+#endif
     this->disconnect();
     return;
   }
@@ -103,6 +128,10 @@ void TeslaBLEClient::discovered_() {
   this->set_timeout("link", LINK_TIMEOUT_MS, [this]() {
     if (!this->link_up_ && this->state() == espbt::ClientState::ESTABLISHED) {
       ESP_LOGW(TAG, "Timed out while subscribing to the car's messages");
+#ifdef USE_TESLA_BLE_DEBUG
+      if (this->parent_ != nullptr)
+        this->parent_->on_debug_client_error("ble_sub timeout");
+#endif
       this->disconnect();
     }
   });
@@ -126,6 +155,10 @@ void TeslaBLEClient::read_rssi() {
   this->run_later([this, copy = std::vector<uint8_t>(data.begin(), data.end())]() { this->write_(copy); });
   if (::tesla::go::Select(nullptr, this->write_done_, ::tesla::go::After(WRITE_TIMEOUT)) == 0)
     return *this->write_done_.TryRecv();
+#ifdef USE_TESLA_BLE_DEBUG
+  if (this->parent_ != nullptr)
+    this->parent_->on_debug_client_error("ble_write timeout");
+#endif
   this->CancelConnection();
   return ERR_WRITE_UNCONFIRMED;
 }
@@ -140,6 +173,10 @@ void TeslaBLEClient::write_(const std::vector<uint8_t> &data) {
                                            ESP_GATT_AUTH_REQ_NONE);
   if (err != ESP_OK) {
     ESP_LOGW(TAG, "Write failed: %s", esp_err_to_name(err));
+#ifdef USE_TESLA_BLE_DEBUG
+    if (this->parent_ != nullptr)
+      this->parent_->on_debug_client_error(std::string("ble_write ") + esp_err_to_name(err));
+#endif
     this->write_failed_(ERR_WRITE_FAILED);
   }
 }

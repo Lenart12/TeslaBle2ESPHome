@@ -82,6 +82,91 @@ SCHEMAS = {
     platform: {key: _schema(platform, row) for key, row in rows.items()} for platform, rows in ENTITIES.items()
 }
 
+DEBUG_ENTITIES: dict[str, dict[str, dict[str, Any]]] = {
+    "binary_sensor": {
+        "debug_streaming_active": {
+            "name": "Streaming active",
+            "hub": "set_debug_streaming_active_binary_sensor",
+            "icon": "mdi:broadcast",
+            "entity_category": "diagnostic",
+        },
+    },
+    "sensor": {
+        "debug_stream_pushes": {
+            "name": "Stream pushes",
+            "hub": "set_debug_stream_pushes_sensor",
+            "state_class": "total_increasing",
+            "accuracy_decimals": 0,
+            "icon": "mdi:counter",
+            "entity_category": "diagnostic",
+        },
+        "debug_stream_errors": {
+            "name": "Stream errors",
+            "hub": "set_debug_stream_errors_sensor",
+            "state_class": "total_increasing",
+            "accuracy_decimals": 0,
+            "icon": "mdi:alert-circle-outline",
+            "entity_category": "diagnostic",
+        },
+        "debug_ble_reconnects": {
+            "name": "BLE reconnects",
+            "hub": "set_debug_ble_reconnects_sensor",
+            "state_class": "total_increasing",
+            "accuracy_decimals": 0,
+            "icon": "mdi:bluetooth-connect",
+            "entity_category": "diagnostic",
+        },
+        "debug_dropped_packets": {
+            "name": "Dropped packets",
+            "hub": "set_debug_dropped_packets_sensor",
+            "state_class": "total_increasing",
+            "accuracy_decimals": 0,
+            "icon": "mdi:package-variant-remove",
+            "entity_category": "diagnostic",
+        },
+        "debug_passive_counter": {
+            "name": "Passive counter",
+            "hub": "set_debug_passive_counter_sensor",
+            "accuracy_decimals": 0,
+            "icon": "mdi:key-wireless",
+            "entity_category": "diagnostic",
+        },
+        "debug_worker_stack_free": {
+            "name": "Worker stack free",
+            "hub": "set_debug_worker_stack_free_sensor",
+            "unit_of_measurement": "B",
+            "state_class": "measurement",
+            "accuracy_decimals": 0,
+            "icon": "mdi:memory",
+            "entity_category": "diagnostic",
+        },
+    },
+    "text_sensor": {
+        "debug_last_event": {
+            "name": "Last event",
+            "hub": "set_debug_last_event_text_sensor",
+            "icon": "mdi:timeline-text-outline",
+            "entity_category": "diagnostic",
+        },
+        "debug_last_error": {
+            "name": "Last error",
+            "hub": "set_debug_last_error_text_sensor",
+            "icon": "mdi:alert-outline",
+            "entity_category": "diagnostic",
+        },
+        "debug_stream_status": {
+            "name": "Stream status",
+            "hub": "set_debug_stream_status_text_sensor",
+            "icon": "mdi:information-outline",
+            "entity_category": "diagnostic",
+        },
+    },
+}
+
+DEBUG_SCHEMAS = {
+    platform: {key: _schema(platform, row) for key, row in rows.items()} for platform, rows in DEBUG_ENTITIES.items()
+}
+
 
 def _run(call: str, parameters: str = "") -> str:
     """C++ that calls a method of the library's Vehicle, with its arguments as C++, or a ::function of our own."""
@@ -173,7 +258,9 @@ async def _create(platform: str, hub: MockObj, key: str, row: dict[str, Any], co
         _listen(hub, "charge_state", f"{var}->set_car_max(data == nullptr ? std::nullopt : {current_max})")
 
 
-def with_defaults(platform: str, key: str, config: ConfigType | None, car_id: str | None) -> ConfigType:
+def with_defaults(
+    platform: str, key: str, config: ConfigType | None, car_id: str | None, name: str | None = None
+) -> ConfigType:
     """Fills in the name and the device. Several cars are told apart by their device, or else by their id."""
     car, _ = find_car(car_id)
     config = {} if config is None else config.copy()
@@ -182,8 +269,25 @@ def with_defaults(platform: str, key: str, config: ConfigType | None, car_id: st
         config.setdefault(CONF_DEVICE_ID, id_name(device))
     if CONF_NAME not in config and CONF_ID not in config:
         prefix = f"{car_id.replace('_', ' ').title()} " if device is None and shares_a_device() and car_id else ""
-        config[CONF_NAME] = prefix + entity_name(platform, key)
+        config[CONF_NAME] = prefix + (name or entity_name(platform, key))
     return config
+
+
+def debug_entities_config(car_id: str | None) -> dict[str, dict[str, ConfigType]]:
+    return {
+        platform: {
+            key: schema(with_defaults(platform, key, None, car_id, DEBUG_ENTITIES[platform][key]["name"]))
+            for key, schema in schemas.items()
+        }
+        for platform, schemas in DEBUG_SCHEMAS.items()
+    }
+
+
+async def debug_entities_to_code(hub: MockObj, entities_by_platform: dict[str, dict[str, ConfigType]]) -> None:
+    for platform, entities in entities_by_platform.items():
+        for key, entity_config in entities.items():
+            var = await getattr(MODULES[platform], f"new_{platform}")(entity_config)
+            cg.add(getattr(hub, DEBUG_ENTITIES[platform][key]["hub"])(var))
 
 
 def platform_schema(platform: str) -> Callable[[ConfigType], ConfigType]:

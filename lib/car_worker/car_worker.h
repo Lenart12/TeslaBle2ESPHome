@@ -62,6 +62,16 @@ class CarEvents {
   virtual void on_car_key(const bytes &key) = 0;
   /// Monotonic high-water mark for the legacy VCSEC passive-entry counter.
   virtual void on_legacy_counter(uint32_t counter) {}
+#ifdef USE_TESLA_BLE_DEBUG
+  virtual void on_debug_event(const std::string &event) {}
+  virtual void on_debug_error(const std::string &error) {}
+  virtual void on_debug_stream_state(bool active, const std::string &status) {}
+  virtual void on_debug_stream_push() {}
+  virtual void on_debug_stream_error(const std::string &error) {}
+  virtual void on_debug_ble_link(bool up, int mtu) {}
+  virtual void on_debug_passive_counter(uint32_t counter) {}
+  virtual void on_debug_worker_heartbeat() {}
+#endif
 };
 
 class CarWorker {
@@ -160,6 +170,9 @@ class CarWorker {
   void drain_stream_(const Context &link, Vehicle &vehicle);
   void send_stream_ack_(const Context &link, Vehicle &vehicle);
   void clear_stream_();
+#ifdef USE_TESLA_BLE_DEBUG
+  void emit_debug_stream_state_();
+#endif
 
   /// Runs stream keepalives and passive-entry responses while the worker waits for a slow poll or command.
   struct WorkerTimer : ::tesla::go::Timer {
@@ -249,6 +262,12 @@ class CarWorker {
   PassiveAction last_passive_action_{PassiveAction::NONE};
   uint8_t passive_iv_retry_count_{0};
   bool auth_request_pending_{false};
+#ifdef USE_TESLA_BLE_DEBUG
+  std::atomic<int> debug_last_mtu_{0};
+  bool debug_stream_state_sent_{false};
+  bool debug_stream_active_{false};
+  std::string debug_stream_status_;
+#endif
 };
 
 }  // namespace esphome::tesla_ble

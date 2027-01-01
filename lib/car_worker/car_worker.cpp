@@ -2,6 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#ifdef USE_TESLA_BLE_DEBUG
+#include <cstdio>
+#endif
 #include <limits>
 
 #include "go/log.h"
@@ -29,6 +32,14 @@ static constexpr auto PASSIVE_TOKEN_MAX_AGE = go::seconds(5);
 static std::string describe(const char *what, const error &err) {
   return std::string(what) + ": " + (errors::Is(err, go::DeadlineExceeded) ? ERR_TOO_LATE : err)->String();
 }
+
+#ifdef USE_TESLA_BLE_DEBUG
+static std::string hex_mask(uint32_t mask) {
+  char buf[16];
+  snprintf(buf, sizeof(buf), "0x%02x", unsigned(mask));
+  return buf;
+}
+#endif
 
 /// The car answered, but with a no. Anything that is worth a retry was already retried.
 static bool is_refusal(const error &err) {
@@ -83,6 +94,9 @@ static bool is_in_drive(const CarServer_DriveState &d) {
 }
 
 void CarWorker::link_up(int mtu) {
+#ifdef USE_TESLA_BLE_DEBUG
+  this->debug_last_mtu_.store(mtu, std::memory_order_relaxed);
+#endif
   this->conn_.Reset(mtu);
   this->link_ = Context::WithCancel(this->stop_);
   this->beacons_.Clear();
@@ -199,8 +213,20 @@ void CarWorker::serve_(const Context &link) {
   std::unique_ptr<Vehicle> vehicle;
   struct StreamCleanup {
     CarWorker *worker;
-    ~StreamCleanup() { worker->clear_stream_(); }
+    ~StreamCleanup() {
+      worker->clear_stream_();
+#ifdef USE_TESLA_BLE_DEBUG
+      worker->verified_ = false;
+      worker->events_->on_debug_ble_link(false, 0);
+      worker->emit_debug_stream_state_();
+#endif
+    }
   } stream_cleanup{this};
+#ifdef USE_TESLA_BLE_DEBUG
+  this->events_->on_debug_ble_link(true, this->debug_last_mtu_.load(std::memory_order_relaxed));
+  this->events_->on_debug_worker_heartbeat();
+  this->emit_debug_stream_state_();
+#endif
   error err = this->prepare_key_();
   if (err == nullptr)
     std::tie(vehicle, err) = vehicle::NewVehicle(&this->conn_, this->key_);
@@ -442,6 +468,10 @@ error CarWorker::poll_(const Context &poll, Vehicle &vehicle, bool *reachable) {
   if (!status.has_value())
     return protocol::ErrBadResponse;
   *reachable = true;
+#ifdef USE_TESLA_BLE_DEBUG
+  const bool was_verified = this->verified_;
+  const bool was_awake = this->awake_;
+#endif
   this->verified_ = true;
   this->lost_at_.reset();
   this->body.last = start;
@@ -452,6 +482,12 @@ error CarWorker::poll_(const Context &poll, Vehicle &vehicle, bool *reachable) {
   this->set_connected_(true);
 
   const bool awake = status->vehicleSleepStatus == VCSEC_VehicleSleepStatus_E_VEHICLE_SLEEP_STATUS_AWAKE;
+#ifdef USE_TESLA_BLE_DEBUG
+  if (!was_verified)
+    this->events_->on_debug_event(std::string("verified awake=") + (awake ? "1" : "0"));
+  else if (awake != was_awake)
+    this->events_->on_debug_event(awake ? "car_awake" : "car_asleep");
+#endif
   if (awake && !this->awake_) {
     this->start_fast_polling_();
     for (auto &group : this->groups)
@@ -466,6 +502,10 @@ error CarWorker::poll_(const Context &poll, Vehicle &vehicle, bool *reachable) {
     this->stream_change_until_ = {};
     this->infotainment_ready_ = false;
     this->clear_stream_();
+#ifdef USE_TESLA_BLE_DEBUG
+    this->emit_debug_stream_state_();
+    this->events_->on_debug_worker_heartbeat();
+#endif
     return nullptr;
   }
   if (changed)
@@ -494,6 +534,9 @@ error CarWorker::poll_(const Context &poll, Vehicle &vehicle, bool *reachable) {
       if (ctx.Err() != nullptr || (limit.Err() == nullptr && !is_refusal(dataErr)))
         return dataErr;
       LOG_INFO("No data for category %d: %s", int(i), dataErr->String().c_str());  // but the others may still work
+#ifdef USE_TESLA_BLE_DEBUG
+      this->events_->on_debug_event("poll_skip cat=" + std::to_string(i) + ": " + dataErr->String());
+#endif
     }
     this->update_activity_(category, data.get());
     group.last = start;
@@ -501,6 +544,10 @@ error CarWorker::poll_(const Context &poll, Vehicle &vehicle, bool *reachable) {
       this->changed_.reset();
     this->events_->on_vehicle_data(category, std::move(data));
   }
+#ifdef USE_TESLA_BLE_DEBUG
+  this->emit_debug_stream_state_();
+  this->events_->on_debug_worker_heartbeat();
+#endif
   return nullptr;
 }
 
@@ -547,6 +594,9 @@ void CarWorker::on_broadcast_(const universal::RoutableMessage &message) {
     this->broadcast_poll_at_ =
         std::max(*this->broadcast_poll_at_, *this->last_broadcast_poll_ + this->broadcast_cooldown);
   this->broadcast_wake_.TrySend({});
+#ifdef USE_TESLA_BLE_DEBUG
+  this->events_->on_debug_event("vcsec_broadcast");
+#endif
 }
 
 void CarWorker::invalidate_verification_(Vehicle &vehicle) {
@@ -574,6 +624,10 @@ bool CarWorker::handle_passive_vcsec_(ByteView raw) {
       if (!Equal(tok, this->last_auth_token_)) {
         this->last_auth_token_.assign(tok.begin(), tok.end());
         this->passive_iv_retry_count_ = 0;
+#ifdef USE_TESLA_BLE_DEBUG
+        if (this->passive_entry_.load() || this->passive_used_on_link_)
+          this->events_->on_debug_event("passive_req lvl=" + std::to_string(unsigned(req.requestedLevel)));
+#endif
       }
       this->last_auth_level_ = req.requestedLevel;
       this->last_auth_rx_at_ = go::Now();
@@ -593,9 +647,16 @@ bool CarWorker::handle_passive_vcsec_(ByteView raw) {
       const auto &sms = cs.signedMessageStatus;
       if (cs.operationStatus == VCSEC_OperationStatus_E_OPERATIONSTATUS_OK) {
         this->passive_iv_retry_count_ = 0;
+#ifdef USE_TESLA_BLE_DEBUG
+        this->events_->on_debug_event("passive_ok ctr=" + std::to_string(sms.counter));
+#endif
       } else {
         LOG_WARNING("Passive entry rejected (counter=%u, info=%u)", unsigned(sms.counter),
                     unsigned(sms.signedMessageInformation));
+#ifdef USE_TESLA_BLE_DEBUG
+        this->events_->on_debug_error("passive_rej ctr=" + std::to_string(sms.counter) +
+                                      " info=" + std::to_string(sms.signedMessageInformation));
+#endif
         if (sms.signedMessageInformation == passive_auth::kFaultIvSmallerThanExpected) {
           this->legacy_counter_synced_ = false;
           this->legacy_passive_retry_at_ = {};
@@ -665,6 +726,9 @@ bool CarWorker::sync_legacy_counter_(const Context &link, Vehicle &vehicle) {
   auto [raw, err] = vehicle.Send(ctx, DomainVCSEC, req, connector::AuthMethod::None);
   if (err != nullptr) {
     LOG_INFO("Passive entry session sync failed: %s", err->String().c_str());
+#ifdef USE_TESLA_BLE_DEBUG
+    this->events_->on_debug_error("passive_sync: " + err->String());
+#endif
     this->legacy_passive_retry_at_ = go::Now() + this->retry_delay;
     return false;
   }
@@ -672,6 +736,9 @@ bool CarWorker::sync_legacy_counter_(const Context &link, Vehicle &vehicle) {
   if (proto::Unmarshal(raw, msg.get()) != nullptr ||
       msg->which_sub_message != PassiveAuth_FromVCSECMessage_sessionInfo_tag) {
     LOG_WARNING("Passive entry session sync returned unexpected reply");
+#ifdef USE_TESLA_BLE_DEBUG
+    this->events_->on_debug_error("passive_sync: unexpected reply");
+#endif
     this->legacy_passive_retry_at_ = go::Now() + this->retry_delay;
     return false;
   }
@@ -680,6 +747,10 @@ bool CarWorker::sync_legacy_counter_(const Context &link, Vehicle &vehicle) {
     LOG_ERROR("Passive entry counter exhausted; pair a new key");
   this->legacy_counter_synced_ = true;
   this->legacy_passive_retry_at_ = {};
+#ifdef USE_TESLA_BLE_DEBUG
+  this->events_->on_debug_passive_counter(this->legacy_counter_);
+  this->events_->on_debug_event("passive_sync ctr=" + std::to_string(this->legacy_counter_));
+#endif
   return true;
 }
 
@@ -691,6 +762,9 @@ error CarWorker::send_passive_response_(const Context &ctx, PassiveAuth_Authenti
     return errors::New("legacy counter exhausted");
   }
   const uint32_t counter = ++this->legacy_counter_;
+#ifdef USE_TESLA_BLE_DEBUG
+  this->events_->on_debug_passive_counter(counter);
+#endif
   if (counter > this->legacy_counter_persisted_) {
     const uint32_t max_u32 = std::numeric_limits<uint32_t>::max();
     this->legacy_counter_persisted_ =
@@ -701,13 +775,27 @@ error CarWorker::send_passive_response_(const Context &ctx, PassiveAuth_Authenti
                                                               level, rejection, sig_type, token_aad);
   if (err != nullptr) {
     LOG_WARNING("Passive entry encode failed: %s", err->String().c_str());
+#ifdef USE_TESLA_BLE_DEBUG
+    this->events_->on_debug_error("passive_encode: " + err->String());
+#endif
     return err;
   }
   this->passive_used_on_link_ = true;
   if (error tx_err = this->conn_.Send(ctx, env)) {
     LOG_WARNING("Passive entry send failed: %s", tx_err->String().c_str());
+#ifdef USE_TESLA_BLE_DEBUG
+    this->events_->on_debug_error("passive_tx: " + tx_err->String());
+#endif
     return tx_err;
   }
+#ifdef USE_TESLA_BLE_DEBUG
+  const char *kind =
+      rejection == PassiveAuth_AuthenticationRejection_AUTHENTICATIONREJECTION_PASSIVE_DISABLED ? "deny"
+      : sig_type == PassiveAuth_SignatureType_SIGNATURE_TYPE_AES_GCM_TOKEN                      ? "allow"
+      : this->passive_entry_.load()                                                             ? "prompt"
+                                                                                                : "revoke";
+  this->events_->on_debug_event(std::string("passive_tx ") + kind + " ctr=" + std::to_string(counter));
+#endif
   return nullptr;
 }
 
@@ -867,7 +955,61 @@ void CarWorker::clear_stream_() {
   this->stream_stage_pending_ = 0;
   this->last_stream_ack_.clear();
   this->stream_ack_due_.reset();
+#ifdef USE_TESLA_BLE_DEBUG
+  this->emit_debug_stream_state_();
+#endif
 }
+
+#ifdef USE_TESLA_BLE_DEBUG
+void CarWorker::emit_debug_stream_state_() {
+  const bool active = this->stream_recv_ != nullptr;
+  std::string status;
+  if (!this->streaming) {
+    status = "disabled";
+  } else if (!this->verified_) {
+    status = "offline";
+  } else if (!this->awake_) {
+    status = "asleep";
+  } else if (!this->should_stream_()) {
+    status = "idle";
+  } else {
+    if (!active) {
+      status = go::Now() < this->stream_retry_at_ ? "retry" : "starting";
+    } else {
+      const uint32_t target = this->streamable_mask_();
+      if (this->stream_subscribed_mask_ != target) {
+        status = "staging " + hex_mask(this->stream_subscribed_mask_) + "/" + hex_mask(target);
+      } else if ((this->stream_acked_mask_ & target) != target) {
+        status = "active " + hex_mask(target) + " ack=" + hex_mask(this->stream_acked_mask_ & target);
+      } else {
+        status = "active " + hex_mask(target);
+      }
+    }
+    std::string reasons;
+    const auto add = [&](bool flag, const char *name) {
+      if (!flag)
+        return;
+      if (!reasons.empty())
+        reasons += ',';
+      reasons += name;
+    };
+    add(this->charging_, "chg");
+    add(this->climate_active_, "cli");
+    add(this->in_drive_, "drv");
+    add(this->body_active_, "body");
+    add(this->is_fast_polling_(), "fast");
+    add(this->is_recently_changed_(), "chg5m");
+    if (!reasons.empty())
+      status += " (" + reasons + ")";
+  }
+  if (!this->debug_stream_state_sent_ || active != this->debug_stream_active_ || status != this->debug_stream_status_) {
+    this->debug_stream_state_sent_ = true;
+    this->debug_stream_active_ = active;
+    this->debug_stream_status_ = status;
+    this->events_->on_debug_stream_state(active, status);
+  }
+}
+#endif
 
 /// Acknowledges what arrived since the last ack, or repeats that one.
 void CarWorker::send_stream_ack_(const Context &link, Vehicle &vehicle) {
@@ -882,8 +1024,12 @@ void CarWorker::send_stream_ack_(const Context &link, Vehicle &vehicle) {
   const auto ctx = Context::WithTimeout(link, this->answer_timeout);
   auto [recv, err] = vehicle.getReceiver(ctx, DomainInfotainment, ack, vehicle.authMethod);
   this->stream_next_keepalive_ = go::Now() + this->stream_keepalive_interval;
-  if (err != nullptr)
+  if (err != nullptr) {
     LOG_WARNING("Stream VehicleDataAck failed: %s", err->String().c_str());
+#ifdef USE_TESLA_BLE_DEBUG
+    this->events_->on_debug_stream_error("ack: " + err->String());
+#endif
+  }
 }
 
 /// Sends a VehicleDataAck inside the car's ~5 s idle watchdog, unless one for something new was just sent.
@@ -933,6 +1079,10 @@ void CarWorker::subscribe_failed_(const Context &poll, const char *what, const e
   LOG_INFO("Stream %s failed: %s", what, err->String().c_str());
   this->clear_stream_();
   this->stream_retry_at_ = go::Now() + this->stream_retry_delay;
+#ifdef USE_TESLA_BLE_DEBUG
+  this->events_->on_debug_stream_error(std::string(what) + ": " + err->String());
+  this->emit_debug_stream_state_();
+#endif
 }
 
 void CarWorker::cancel_stream_(const Context &poll, Vehicle &vehicle) {
@@ -940,38 +1090,62 @@ void CarWorker::cancel_stream_(const Context &poll, Vehicle &vehicle) {
   this->clear_stream_();
   if (!was_active || !this->awake_)
     return;
+#ifdef USE_TESLA_BLE_DEBUG
+  this->events_->on_debug_event("stream_cancel");
+#endif
   const auto ctx = Context::WithTimeout(poll, this->answer_timeout);
   const bytes payload = stream_proto::encode_cancel_vehicle_data_subscription();
   auto [reply, err] = vehicle.Send(ctx, DomainInfotainment, payload, vehicle.authMethod);
-  if (err != nullptr)
+  if (err != nullptr) {
     LOG_INFO("Stream cancel failed: %s", err->String().c_str());
+#ifdef USE_TESLA_BLE_DEBUG
+    this->events_->on_debug_stream_error("cancel: " + err->String());
+#endif
+  }
 }
 
 void CarWorker::maintain_stream_(const Context &link, const Context &poll, Vehicle &vehicle) {
   if (!this->should_stream_()) {
     if (this->stream_recv_ != nullptr)
       this->cancel_stream_(poll, vehicle);
+#ifdef USE_TESLA_BLE_DEBUG
+    this->emit_debug_stream_state_();
+#endif
     return;
   }
   const auto now = go::Now();
-  if (now < this->stream_retry_at_)
+  if (now < this->stream_retry_at_) {
+#ifdef USE_TESLA_BLE_DEBUG
+    this->emit_debug_stream_state_();
+#endif
     return;
+  }
 
   const uint32_t target = this->streamable_mask_();
   // Restart cleanly from stage 0 if the car stopped sending pushes and pings.
   if (this->stream_recv_ != nullptr && this->stream_subscribed_mask_ == target &&
       now - this->stream_last_rx_ >= this->stream_silence_timeout) {
     LOG_INFO("Stream silent, resubscribing");
+#ifdef USE_TESLA_BLE_DEBUG
+    this->events_->on_debug_stream_error("silence timeout");
+#endif
     this->clear_stream_();
   }
 
   // Stage groups one at a time without cancelling in between so each initial snapshot fits under BLE MTU.
+  const bool stage_timed_out = this->stream_recv_ != nullptr && this->stream_subscribed_mask_ != target &&
+                               this->stream_stage_pending_ != 0 &&
+                               (this->stream_acked_mask_ & this->stream_stage_pending_) == 0 &&
+                               now >= this->stream_stage_deadline_;
   const bool stage_ready = this->stream_recv_ == nullptr ||
                            (this->stream_subscribed_mask_ != target &&
                             (this->stream_stage_pending_ == 0 ||
-                             (this->stream_acked_mask_ & this->stream_stage_pending_) != 0 ||
-                             now >= this->stream_stage_deadline_));
+                             (this->stream_acked_mask_ & this->stream_stage_pending_) != 0 || stage_timed_out));
   if (stage_ready) {
+#ifdef USE_TESLA_BLE_DEBUG
+    if (stage_timed_out)
+      this->events_->on_debug_event("stream_stage_timeout " + hex_mask(this->stream_stage_pending_));
+#endif
     uint32_t next_bit = 0;
     for (const auto category : stream_proto::kStreamOrder) {
       const uint32_t bit = stream_proto::category_bit(category);
@@ -989,6 +1163,10 @@ void CarWorker::maintain_stream_(const Context &link, const Context &poll, Vehic
       this->stream_subscribed_mask_ = next_mask;
       this->stream_stage_pending_ = (this->stream_acked_mask_ & next_bit) != 0 ? 0 : next_bit;
       this->stream_stage_deadline_ = go::Now() + this->stream_stage_timeout;
+#ifdef USE_TESLA_BLE_DEBUG
+      this->events_->on_debug_event("stream_stage " + hex_mask(next_mask) + "/" + hex_mask(target));
+      this->emit_debug_stream_state_();
+#endif
       this->drain_stream_(link, vehicle);
       return;
     }
@@ -1002,8 +1180,16 @@ void CarWorker::maintain_stream_(const Context &link, const Context &poll, Vehic
       return;
     }
     this->stream_stage_pending_ = 0;
+#ifdef USE_TESLA_BLE_DEBUG
+    this->events_->on_debug_event("stream_renew " + hex_mask(target));
+    this->emit_debug_stream_state_();
+#endif
     this->drain_stream_(link, vehicle);
+    return;
   }
+#ifdef USE_TESLA_BLE_DEBUG
+  this->emit_debug_stream_state_();
+#endif
 }
 
 error CarWorker::handle_stream_message_(const Context &link, Vehicle &vehicle,
@@ -1015,6 +1201,9 @@ error CarWorker::handle_stream_message_(const Context &link, Vehicle &vehicle,
     return nullptr;
   if ((message.flags & 0x08) != 0) {
     LOG_WARNING("Ignoring compressed stream payload (%u B)", unsigned(payload.size()));
+#ifdef USE_TESLA_BLE_DEBUG
+    this->events_->on_debug_stream_error("compressed payload (" + std::to_string(payload.size()) + " B)");
+#endif
     return nullptr;
   }
   if (const std::string sub_err = stream_proto::subscription_response_error(payload); !sub_err.empty()) {
@@ -1072,6 +1261,11 @@ error CarWorker::handle_stream_message_(const Context &link, Vehicle &vehicle,
   auto ack = this->stream_ack_due_.value_or(Stream_VehicleDataAck{});
   if (stream_proto::add_to_ack(vd, ack))
     this->stream_ack_due_ = ack;
+#ifdef USE_TESLA_BLE_DEBUG
+  this->events_->on_debug_stream_push();
+  this->emit_debug_stream_state_();
+  this->events_->on_debug_worker_heartbeat();
+#endif
   return nullptr;
 }
 
@@ -1085,6 +1279,10 @@ void CarWorker::drain_stream_(const Context &link, Vehicle &vehicle) {
       LOG_INFO("Stream error: %s", err->String().c_str());
       this->clear_stream_();
       this->stream_retry_at_ = go::Now() + this->stream_retry_delay;
+#ifdef USE_TESLA_BLE_DEBUG
+      this->events_->on_debug_stream_error("rx: " + err->String());
+      this->emit_debug_stream_state_();
+#endif
       return;
     }
   }

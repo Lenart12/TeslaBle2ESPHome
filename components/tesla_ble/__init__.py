@@ -37,8 +37,10 @@ CONF_POLLING = "polling"
 CONF_FAST = "fast"
 CONF_UNKNOWN_WHILE_ASLEEP = "unknown_while_asleep"
 CONF_STREAMING = "streaming"
+CONF_DEBUG = "debug"
 CONF_MAX_CHARGING_CURRENT = "max_charging_current"
 CONF_ENTITIES = "entities"
+CONF_DEBUG_ENTITIES = "debug_entities"
 
 PLATFORMS = [
     "binary_sensor",
@@ -76,8 +78,11 @@ def shares_a_device() -> bool:
 
 
 def AUTO_LOAD(config: ConfigType | list[ConfigType] | None) -> list[str]:
-    everything = any(not car.get(CONF_INTERNAL) for car in _cars(config))
-    return ["esp32_ble_client", "esp32_ble_tracker", *(PLATFORMS if everything else [])]
+    cars = _cars(config)
+    everything = any(not car.get(CONF_INTERNAL) for car in cars)
+    debug = any(car.get(CONF_DEBUG) for car in cars)
+    extra = PLATFORMS if everything else (["binary_sensor", "sensor", "text_sensor"] if debug else [])
+    return ["esp32_ble_client", "esp32_ble_tracker", *extra]
 
 
 tesla_ble_ns = cg.esphome_ns.namespace("tesla_ble")
@@ -193,7 +198,7 @@ def _resolve_polling(config: ConfigType) -> ConfigType:
 
 def _add_entities(config: ConfigType) -> ConfigType:
     """Adds every entity that the user didn't configure, unless the car is internal."""
-    from .entities import ENTITIES, SCHEMAS, poll_group, with_defaults
+    from .entities import ENTITIES, SCHEMAS, debug_entities_config, poll_group, with_defaults
 
     never = {
         (platform, key): group
@@ -207,12 +212,14 @@ def _add_entities(config: ConfigType) -> ConfigType:
                 f"The {platform} '{key}' needs the group '{group}', which is never read. Give it an interval under '{CONF_POLLING}'",
                 path=[CONF_POLLING, group],
             )
-    if config[CONF_INTERNAL]:
-        return config
-
     car_id = config[CONF_ID].id
     if car_id is None and find_car(car_id)[1]:
         raise cv.Invalid("With several cars, each one needs an id")
+    if config[CONF_DEBUG]:
+        config[CONF_DEBUG_ENTITIES] = debug_entities_config(car_id)
+    if config[CONF_INTERNAL]:
+        return config
+
     config[CONF_ENTITIES] = {
         platform: {
             key: schema(with_defaults(platform, key, None, car_id))
@@ -246,6 +253,7 @@ CONFIG_SCHEMA = cv.All(
             ),
             cv.Optional(CONF_UNKNOWN_WHILE_ASLEEP, default=False): cv.boolean,
             cv.Optional(CONF_STREAMING, default=True): cv.boolean,
+            cv.Optional(CONF_DEBUG, default=False): cv.boolean,
             # Where the slider ends, in A. The most that any Tesla has charged with is 80
             cv.Optional(CONF_MAX_CHARGING_CURRENT, default=48): cv.int_range(5, 80),
             # Fires once the car has answered over a secure session, not on the bare BLE link
@@ -320,7 +328,11 @@ async def to_code(config: ConfigType) -> None:
             cg.add(var.set_polling(state_category(name), *settings))
     await automation.build_callback_automations(var, config, _CALLBACK_AUTOMATIONS)
 
-    from .entities import platform_to_code
+    from .entities import debug_entities_to_code, platform_to_code
 
     for platform, entities in config.get(CONF_ENTITIES, {}).items():
         await platform_to_code(platform)({CONF_TESLA_BLE_ID: config[CONF_ID], **entities})
+    if config[CONF_DEBUG]:
+        cg.add_define("USE_TESLA_BLE_DEBUG")
+        cg.add_build_flag("-DUSE_TESLA_BLE_DEBUG")
+        await debug_entities_to_code(var, config.get(CONF_DEBUG_ENTITIES, {}))
